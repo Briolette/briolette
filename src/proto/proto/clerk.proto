@@ -86,8 +86,8 @@ message TrustBundle {
   repeated bytes ttc_group_public_keys = 1;
   // Enable key rotation on epoch signatures.
   repeated bytes epoch_signing_keys = 2;
-  // Enable management of trusted mints.
-  repeated bytes mint_signing_keys = 4;
+  // The coin mint keys.
+  repeated briolette.token.TrustedKey mint_signing_keys = 12;
   // Add service URIs for failover, recovery registration, etc.
   briolette.ServiceMap service_map = 6;
   // The NAC groups whose members may request tickets, each with the lifetime
@@ -102,9 +102,10 @@ message TrustBundle {
   repeated briolette.token.TicketClass ticket_classes = 9;
   // The groups of the treasuries that issue ticket tokens.
   repeated bytes treasury_group_public_keys = 10;
-  // 3 and 8 match ExtendedEpochData's retired fields. 11 is for the token
-  // schemas the network accepts.
-  reserved 3, 8, 11;
+  // 3 and 8 match ExtendedEpochData's retired fields. 4 held the coin mint
+  // keys before they had retirement dates. 11 is for the token schemas the
+  // network accepts.
+  reserved 3, 4, 8, 11;
 }
 
 // A challenge that identifies a double spender.

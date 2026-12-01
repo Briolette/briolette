@@ -142,7 +142,7 @@ impl DoubleSpendChallenge {
     pub fn is_proven(
         &self,
         ttc_group_public_keys: &[Vec<u8>],
-        mint_signing_keys: &Vec<Vec<u8>>,
+        mint_signing_keys: &[crate::briolette::token::TrustedKey],
         tickets: &crate::briolette::token::TicketTrust,
     ) -> bool {
         self.evidence.as_ref().map_or(false, |evidence| {
@@ -157,6 +157,7 @@ impl DoubleSpendChallenge {
 #[cfg(test)]
 mod bundle_tests {
     use super::*;
+    use crate::briolette::token::TrustedKey;
     use p256::ecdsa::signature::Signer;
     use p256::ecdsa::SigningKey;
     use p256::pkcs8::EncodePublicKey;
@@ -189,7 +190,7 @@ mod bundle_tests {
 
     fn bundle() -> TrustBundle {
         TrustBundle {
-            mint_signing_keys: vec![b"mint".to_vec()],
+            mint_signing_keys: vec![TrustedKey::current(b"mint".to_vec())],
             ..Default::default()
         }
     }
@@ -205,7 +206,7 @@ mod bundle_tests {
         assert_eq!(without.verify(&der(&key)), Ok(true));
         // Another bundle doesn't.
         let mut swapped = update.clone();
-        swapped.trust_bundle.as_mut().unwrap().mint_signing_keys.push(b"another".to_vec());
+        swapped.trust_bundle.as_mut().unwrap().mint_signing_keys.push(TrustedKey::current(b"another".to_vec()));
         assert_eq!(swapped.verify(&der(&key)), Err(BrioletteErrorCode::InvalidEpochSignature));
         // Nor does a missing part.
         let mut no_data = update.clone();
@@ -226,12 +227,12 @@ mod bundle_tests {
 #[cfg(test)]
 mod ticket_class_tests {
     use super::*;
-    use crate::briolette::token::TicketClass;
+    use crate::briolette::token::{TicketClass, TrustedKey};
 
     fn class(lifetime: u32) -> TicketClass {
         TicketClass {
             lifetime,
-            mint_keys: vec![vec![lifetime as u8]],
+            mint_keys: vec![TrustedKey::current(vec![lifetime as u8])],
         }
     }
 
