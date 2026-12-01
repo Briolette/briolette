@@ -45,12 +45,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .quiet(false)
         .verbosity(3)
         .timestamp(stderrlog::Timestamp::Millisecond)
-        .init()
-        .unwrap();
+        .init()?;
     let args = Args::parse();
-    let addr = args.listen_address.parse().unwrap();
-    let tokenmap =
-        BrioletteTokenMap::new(&args.database.as_path().to_str().unwrap().to_string()).await?;
+    let addr = args.listen_address.parse()?;
+    let database = args
+        .database
+        .to_str()
+        .ok_or("the database path isn't valid UTF-8")?;
+    let tokenmap = BrioletteTokenMap::new(&database.to_string()).await?;
     tonic::transport::Server::builder()
         .add_service(TokenMapServer::new(tokenmap))
         .serve(addr)
