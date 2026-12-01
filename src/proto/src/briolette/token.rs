@@ -947,15 +947,15 @@ impl DoubleSpendEvidence {
         }
         let pseudonym = v0::pseudonym(&self.conflicting[0].signature).ok_or(invalid)?;
 
-        // The transfers must differ: signing one transfer twice gives two
-        // signatures but moves the token once.
-        let transfers: Vec<Vec<u8>> = self
-            .conflicting
-            .iter()
-            .map(|e| e.transfer.as_ref().map(|t| t.encode_to_vec()).unwrap_or_default())
-            .collect();
-        for (i, transfer) in transfers.iter().enumerate() {
-            if transfers[i + 1..].contains(transfer) {
+        // The signatures must differ. A holder signs a token state once: a
+        // wallet stores the coin when it signs it and resends that copy, so
+        // even the same transfer signed twice is a double spend, since each
+        // copy can move on.
+        for (i, entry) in self.conflicting.iter().enumerate() {
+            if self.conflicting[i + 1..]
+                .iter()
+                .any(|e| e.signature == entry.signature)
+            {
                 return Err(invalid);
             }
         }
@@ -1554,10 +1554,13 @@ mod evidence_tests {
         let other = s.keys.member(b"other");
         let forged = spend(&s.token, &s.to(b"b"), None, &other.1);
         assert_eq!(s.verify(&s.evidence(vec![a.clone(), forged], false)), INVALID);
-        // The same transfer signed twice moves the token once.
+        // One signature, given twice, is one spend.
+        assert_eq!(s.verify(&s.evidence(vec![a.clone(), a.clone()], false)), INVALID);
+        // The same transfer signed twice is a double spend: each copy can
+        // move on.
         let again = spend(&s.token, &a_ticket, None, &s.spender.1);
         assert_ne!(again.signature, a.signature);
-        assert_eq!(s.verify(&s.evidence(vec![a.clone(), again], false)), INVALID);
+        assert!(s.verify(&s.evidence(vec![a.clone(), again], false)).is_ok());
         // The spender's ticket must be a valid ticket token.
         let b = spend(&s.token, &s.to(b"b"), None, &s.spender.1);
         let mut unsigned = s.evidence(vec![a, b], false);
