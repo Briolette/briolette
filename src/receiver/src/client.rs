@@ -22,19 +22,42 @@ use prost::Message;
 use tokio;
 use tonic::transport::Uri;
 
+/// Ok if `ok`, else an error saying what `step` failed.
+fn check(ok: bool, step: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("{step} failed").into())
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut client = ReceiverClient::multiconnect(&Uri::try_from("http://[::1]:50056")?).await?;
+    // The receiver server may still be setting up its wallet, so retry for a
+    // while.
+    let uri = Uri::try_from("http://[::1]:50056")?;
+    let mut attempts = 0;
+    let mut client = loop {
+        match ReceiverClient::multiconnect(&uri).await {
+            Ok(client) => break client,
+            Err(e) if attempts < 60 => {
+                attempts += 1;
+                eprintln!("waiting for the receiver: {e}");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
     let registrar_uri = "http://[::1]:50051".to_string();
     let clerk_uri = "http://[::1]:50052".to_string();
     let mint_uri = "http://[::1]:50053".to_string();
     let validate_uri = "http://[::1]:50054".to_string();
     let mut wallet = WalletData::new(registrar_uri, clerk_uri, mint_uri, validate_uri)?;
-    assert!(wallet.initialize_keys(b"client-wallet-001"));
-    assert!(wallet.initialize_credential().await);
-    assert!(wallet.synchronize().await);
-    assert!(wallet.get_tickets(5).await);
-    assert!(wallet.withdraw(5).await);
+    check(wallet.initialize_keys(b"client-wallet-001"), "initialize_keys")?;
+    check(wallet.initialize_credential().await, "initialize_credential")?;
+    check(wallet.synchronize().await, "synchronize")?;
+    check(wallet.get_tickets(5).await, "get_tickets")?;
+    check(wallet.withdraw(5).await, "withdraw")?;
     let request = InitiateRequest::default();
 
     // TODO: make sending this configurable on the command line
@@ -55,7 +78,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let msg = response.into_inner();
     let tx_id = msg.tx_id;
-    let destination = msg.ticket.clone().unwrap();
+    let destination = msg.ticket.clone().ok_or("the receiver sent no ticket")?;
     let mut total = 0;
     for item in msg.items.iter() {
         if let Some(val) = item.amount.as_ref() {
@@ -80,8 +103,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .rev()
         .take(total as usize)
-        .map(|te| token::Token::decode(te.token.as_slice()).unwrap())
-        .collect();
+        .map(|te| token::Token::decode(te.token.as_slice()))
+        .collect::<Result<_, _>>()?;
     let transact_request = TransactRequest {
         tx_id: tx_id.clone(),
         methods: vec![TransactionItemMethod {
@@ -92,14 +115,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Calling receiver: {:?}", transact_request);
     let transact_response = client.transact(transact_request).await?;
     println!("Receiver replied: {:?}", transact_response);
-    assert!(transact_response.into_inner().accept);
+    check(transact_response.into_inner().accept, "the receiver's transact")?;
 
-    assert!(wallet.transfer(total as u32, destination.encode_to_vec()));
+    check(wallet.transfer(total as u32, destination.encode_to_vec()), "transfer")?;
     let transferred = wallet
         .pending_tokens
         .iter()
-        .map(|t| token::Token::decode(t.as_slice()).unwrap())
-        .collect();
+        .map(|t| token::Token::decode(t.as_slice()))
+        .collect::<Result<_, _>>()?;
     let transfer_request = TransferRequest {
         tx_id: tx_id.clone(),
         tokens: transferred,
@@ -107,7 +130,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Calling receiver: {:?}", transfer_request);
     let transfer_response = client.transfer(transfer_request).await?;
     println!("Receiver replied: {:?}", transfer_response);
-    assert!(transfer_response.into_inner().accepted);
+    check(transfer_response.into_inner().accepted, "the receiver's transfer")?;
     wallet.pending_tokens.clear();
 
     Ok(())

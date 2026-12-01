@@ -70,10 +70,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .quiet(false)
         .verbosity(1)
         .timestamp(stderrlog::Timestamp::Millisecond)
-        .init()
-        .unwrap();
+        .init()?;
     let args = Args::parse();
-    let addr = args.listen_address.parse().unwrap();
+    let addr = args.listen_address.parse()?;
     info!("Setting up swapper server...");
     let swapper: BrioletteSwapper = BrioletteSwapper::new(
         args.registrar_uri,
@@ -82,7 +81,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.validate_uri,
     )
     .await
-    .unwrap();
+    .map_err(|code| format!("could not set up the swapper: {code:?}"))?;
     tonic::transport::Server::builder()
         .add_service(SwapperServer::new(swapper))
         .serve(addr)

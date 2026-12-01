@@ -21,7 +21,7 @@ use log::*;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 use tokio::{task, time};
 
@@ -70,6 +70,25 @@ pub struct Transaction {
     amount: token::Amount,
     peer: Option<SocketAddr>,
 }
+/// Reads `lock`. A lock is poisoned only by a panic while it is held, and
+/// none of the receiver's code panics, so a poisoned lock is read as is.
+fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Writes `lock`, as read() reads it.
+fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The error for a receiver whose wallet can't take part in a transaction:
+/// it has no epoch or no ticket.
+fn not_ready() -> BrioletteError {
+    BrioletteError {
+        code: BrioletteErrorCode::InvalidServerState.into(),
+    }
+}
+
 #[derive(Clone)]
 pub struct BrioletteReceiver {
     next_tx_amount: Arc<RwLock<token::Amount>>,
@@ -89,10 +108,14 @@ impl BrioletteReceiver {
         trace!("initializing wallet");
         let mut wd = WalletData::new(registrar_uri, clerk_uri, mint_uri, validate_uri)
             .map_err(|_| BrioletteErrorCode::InvalidMissingFields)?;
-        assert!(wd.initialize_keys(b"receiver-wallet-001"));
-        assert!(wd.initialize_credential().await);
-        assert!(wd.synchronize().await);
-        assert!(wd.get_tickets(5).await);
+        let ready = wd.initialize_keys(b"receiver-wallet-001")
+            && wd.initialize_credential().await
+            && wd.synchronize().await
+            && wd.get_tickets(5).await;
+        if !ready {
+            error!("the receiver's wallet couldn't register, synchronize or get tickets");
+            return Err(BrioletteErrorCode::InvalidServerState);
+        }
 
         // initialize, etc.
         // We start with a 0 amount since this is still a toy example.
@@ -133,7 +156,7 @@ impl BrioletteReceiver {
             });
         }
         // 2. Setup Transaction data
-        let amount = self.next_tx_amount.read().unwrap().clone();
+        let amount = read(&self.next_tx_amount).clone();
         let tx_data = Transaction {
             amount: amount,
             peer: peer,
@@ -142,39 +165,32 @@ impl BrioletteReceiver {
         let mut reply = InitiateReply::default();
 
         let tx_id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        assert!(tx_id != std::usize::MAX - 1);
+        if tx_id >= std::usize::MAX - 1 {
+            return Err(not_ready());
+        }
         reply.tx_id = tx_id.to_le_bytes().to_vec();
         // Determine if the next state is gossip or transact
         // And scope any mutexes grabbed.
         {
-            let wallet = self.wallet.read().unwrap();
+            let wallet = read(&self.wallet);
+            let (Some(epoch_update), Some(ticket)) =
+                (wallet.epoch.epoch_update.as_ref(), wallet.tickets.last())
+            else {
+                return Err(not_ready());
+            };
             let local_epoch = wallet.epoch.epoch;
             // TODO: Add EpochData::verify
-            if request.epoch.is_none()
-                || (request.epoch.is_some() && request.epoch.as_ref().unwrap().epoch != local_epoch)
-            {
+            if request.epoch.as_ref().map(|e| e.epoch) != Some(local_epoch) {
                 trace!("peer epoch mismatch");
-                self.transactions
-                    .write()
-                    .unwrap()
-                    .insert(tx_id, TransactionState::Gossip(tx_data));
+                write(&self.transactions).insert(tx_id, TransactionState::Gossip(tx_data));
             } else {
-                self.transactions
-                    .write()
-                    .unwrap()
-                    .insert(tx_id, TransactionState::Transact(tx_data));
+                write(&self.transactions).insert(tx_id, TransactionState::Transact(tx_data));
             }
-            reply.epoch = wallet.epoch.epoch_update.as_ref().unwrap().data.clone();
-            reply.epoch_signature = wallet
-                .epoch
-                .epoch_update
-                .as_ref()
-                .unwrap()
-                .epoch_signature
-                .clone();
-            reply.ticket = Some(wallet.tickets.last().unwrap().clone().into());
+            reply.epoch = epoch_update.data.clone();
+            reply.epoch_signature = epoch_update.epoch_signature.clone();
+            reply.ticket = Some(ticket.clone().into());
             reply.items.push(TransactionItem {
-                amount: Some(self.next_tx_amount.read().unwrap().clone()),
+                amount: Some(read(&self.next_tx_amount).clone()),
                 name: "test item".to_string(),
                 description: "Some transaction item".to_string(),
                 supported_mint_public_keys: vec![], // default
@@ -195,7 +211,7 @@ impl BrioletteReceiver {
             interval.tick().await;
             loop {
                 let last_state;
-                if let Some(state) = transactions.read().unwrap().get(&id) {
+                if let Some(state) = read(&transactions).get(&id) {
                     last_state = state.clone();
                 } else {
                     // We're done.
@@ -204,18 +220,20 @@ impl BrioletteReceiver {
                 interval.tick().await;
                 debug!("[{}] connection timer fired", id);
                 {
-                    let state = transactions.read().unwrap().get(&id).unwrap().clone();
+                    let Some(state) = read(&transactions).get(&id).cloned() else {
+                        break;
+                    };
                     if state == last_state {
                         info!(
                             "[{}] transaction timed out at {}. aborting...",
                             id,
                             state.name()
                         );
-                        transactions.write().unwrap().remove(&id);
+                        write(&transactions).remove(&id);
                     }
                     if state.complete() {
                         info!("[{}] transaction completed!", id);
-                        transactions.write().unwrap().remove(&id);
+                        write(&transactions).remove(&id);
                     }
                 }
             }
@@ -243,7 +261,7 @@ impl BrioletteReceiver {
                 .unwrap_or(std::usize::MAX.to_le_bytes()),
         );
         let tx_data;
-        if let Some(state) = self.transactions.read().unwrap().get(&id) {
+        if let Some(state) = read(&self.transactions).get(&id) {
             tx_data = state.inner();
         } else {
             // Unknown transaction
@@ -259,11 +277,15 @@ impl BrioletteReceiver {
         let mut reply = GossipReply::default();
         // If their epoch is newer, then we should take their update.
         if let Some(peer_epoch_update) = request.epoch_update.as_ref() {
-            let mut wallet = self.wallet.write().unwrap();
+            let Some(peer_data) = peer_epoch_update.data.as_ref() else {
+                return Err(BrioletteError {
+                    code: BrioletteErrorCode::InvalidMissingFields.into(),
+                });
+            };
+            let mut wallet = write(&self.wallet);
             let local_epoch = wallet.epoch.epoch;
-            let peer_epoch = peer_epoch_update.data.as_ref().unwrap().epoch;
-            if peer_epoch > local_epoch {
-                if wallet.gossip_synchronize(request.epoch_update.as_ref().unwrap()) == false {
+            if peer_data.epoch > local_epoch {
+                if wallet.gossip_synchronize(peer_epoch_update) == false {
                     return Err(BrioletteError {
                         code: BrioletteErrorCode::InvalidEpochSignature.into(),
                     });
@@ -271,13 +293,9 @@ impl BrioletteReceiver {
             }
         } else {
             // If they didn't supply an epoch, then send ours back.
-            let wallet = self.wallet.read().unwrap();
-            reply.epoch_update = wallet.epoch.epoch_update.clone();
+            reply.epoch_update = read(&self.wallet).epoch.epoch_update.clone();
         }
-        self.transactions
-            .write()
-            .unwrap()
-            .insert(id, TransactionState::Transact(tx_data));
+        write(&self.transactions).insert(id, TransactionState::Transact(tx_data));
 
         return Ok(reply);
     }
@@ -296,7 +314,7 @@ impl BrioletteReceiver {
                 .unwrap_or(std::usize::MAX.to_le_bytes()),
         );
         let tx_data;
-        if let Some(state) = self.transactions.read().unwrap().get(&id) {
+        if let Some(state) = read(&self.transactions).get(&id) {
             tx_data = state.inner();
         } else {
             // Unknown transaction
@@ -313,12 +331,12 @@ impl BrioletteReceiver {
         let mut reply = TransactReply::default();
         let mut total_amount = token::Amount::default();
         for method in request.methods.iter() {
-            if self.wallet.read().unwrap().verify_tokens(&method.tokens) == false {
+            if read(&self.wallet).verify_tokens(&method.tokens) == false {
                 error!("proposal had invalid tokens!");
                 reply.accept = false;
                 return Ok(reply);
             }
-            if self.wallet.read().unwrap().payer_ticket_revoked(&method.tokens, false) {
+            if read(&self.wallet).payer_ticket_revoked(&method.tokens, false) {
                 error!("proposal from a payer whose ticket group is revoked");
                 reply.accept = false;
                 return Ok(reply);
@@ -354,10 +372,7 @@ impl BrioletteReceiver {
         }
         // TODO: Add optional validation support
         reply.accept = true;
-        self.transactions
-            .write()
-            .unwrap()
-            .insert(id, TransactionState::Transfer(tx_data));
+        write(&self.transactions).insert(id, TransactionState::Transfer(tx_data));
         return Ok(reply);
     }
 
@@ -376,7 +391,7 @@ impl BrioletteReceiver {
                 .unwrap_or(std::usize::MAX.to_le_bytes()),
         );
         let tx_data;
-        if let Some(state) = self.transactions.read().unwrap().get(&id) {
+        if let Some(state) = read(&self.transactions).get(&id) {
             tx_data = state.inner();
         } else {
             // Unknown transaction
@@ -395,25 +410,20 @@ impl BrioletteReceiver {
         let mut reply = TransferReply::default();
         let mut total_amount = token::Amount::default();
         // TODO: we forcibly validate, but that is not expected.
-        if self.wallet.read().unwrap().verify_tokens(&request.tokens) == false {
+        if read(&self.wallet).verify_tokens(&request.tokens) == false {
             error!("proposal had invalid tokens!");
             reply.accepted = false;
             return Ok(reply);
         }
-        if self.wallet.read().unwrap().payer_ticket_revoked(&request.tokens, true) {
+        if read(&self.wallet).payer_ticket_revoked(&request.tokens, true) {
             error!("transfer from a payer whose ticket group is revoked");
             reply.accepted = false;
             return Ok(reply);
         }
-        let expected_ticket: token::Token = self
-            .wallet
-            .read()
-            .unwrap()
-            .tickets
-            .last()
-            .unwrap()
-            .clone()
-            .into();
+        let Some(expected_ticket) = read(&self.wallet).tickets.last().cloned() else {
+            return Err(not_ready());
+        };
+        let expected_ticket: token::Token = expected_ticket.into();
         for token in request.tokens.iter() {
             let Some(effective) = token.effective_amount() else {
                 error!("transfer had token with invalid effective amount!");
@@ -466,17 +476,69 @@ impl BrioletteReceiver {
         );
         for token in &mut request.tokens.clone() {
             // TODO: Verify!
-            self.wallet
-                .write()
-                .unwrap()
-                .tokens
-                .push(token.clone().into());
+            write(&self.wallet).tokens.push(token.clone().into());
         }
-        self.transactions
-            .write()
-            .unwrap()
-            .insert(id, TransactionState::Complete(tx_data));
+        write(&self.transactions).insert(id, TransactionState::Complete(tx_data));
 
         return Ok(reply);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use briolette_proto::briolette::clerk::EpochUpdate;
+
+    /// A receiver whose wallet has no epoch and no tickets, with one
+    /// transaction from `peer` in gossip.
+    fn receiver(peer: Option<SocketAddr>) -> BrioletteReceiver {
+        let mut transactions = HashMap::new();
+        transactions.insert(
+            1,
+            TransactionState::Gossip(Transaction {
+                amount: token::Amount::default(),
+                peer,
+            }),
+        );
+        BrioletteReceiver {
+            next_tx_amount: Arc::new(RwLock::new(token::Amount::default())),
+            next_id: Arc::new(AtomicUsize::new(2)),
+            transactions: Arc::new(RwLock::new(transactions)),
+            wallet: Arc::new(RwLock::new(WalletData::default())),
+        }
+    }
+
+    #[test]
+    fn a_peers_epoch_update_without_data_is_refused() {
+        let receiver = receiver(None);
+        let request = GossipRequest {
+            tx_id: 1usize.to_le_bytes().to_vec(),
+            epoch_update: Some(EpochUpdate::default()),
+        };
+        let err = receiver.gossip_impl(&request, None).unwrap_err();
+        assert_eq!(err.code, BrioletteErrorCode::InvalidMissingFields as i32);
+        // The receiver keeps working.
+        let request = GossipRequest {
+            epoch_update: None,
+            ..request
+        };
+        assert!(receiver.gossip_impl(&request, None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_receiver_without_an_epoch_or_ticket_refuses_payments() {
+        let receiver = receiver(None);
+        let initiate = InitiateRequest {
+            version: Version::Current.into(),
+            ..Default::default()
+        };
+        let err = receiver.initiate_impl(&initiate, None).await.unwrap_err();
+        assert_eq!(err.code, BrioletteErrorCode::InvalidServerState as i32);
+        let transfer = TransferRequest {
+            tx_id: 1usize.to_le_bytes().to_vec(),
+            ..Default::default()
+        };
+        let err = receiver.transfer_impl(&transfer, None).await.unwrap_err();
+        assert_eq!(err.code, BrioletteErrorCode::InvalidServerState as i32);
     }
 }

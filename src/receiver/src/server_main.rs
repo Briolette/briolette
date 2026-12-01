@@ -70,10 +70,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .quiet(false)
         .verbosity(2)
         .timestamp(stderrlog::Timestamp::Millisecond)
-        .init()
-        .unwrap();
+        .init()?;
     let args = Args::parse();
-    let addr = args.listen_address.parse().unwrap();
+    let addr = args.listen_address.parse()?;
     info!("Setting up server...");
     let mut receiver = BrioletteReceiver::new(
         args.registrar_uri,
@@ -82,7 +81,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.validate_uri,
     )
     .await
-    .unwrap();
+    .map_err(|code| format!("could not set up the receiver: {code:?}"))?;
     receiver.next_amount(2, 0);
     tonic::transport::Server::builder()
         .add_service(ReceiverServer::new(receiver))
