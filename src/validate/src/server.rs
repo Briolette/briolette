@@ -88,7 +88,6 @@ impl BrioletteValidate {
         let tickets = bundle.ticket_trust();
         for token in request.tokens.iter() {
             token.verify(
-                &bundle.ttc_group_public_keys[0],
                 &bundle.mint_signing_keys,
                 &tickets,
             )?;

@@ -124,6 +124,7 @@ impl TrustBundle {
         crate::briolette::token::TicketTrust {
             classes: self.ticket_classes.clone(),
             treasury_group_public_keys: self.treasury_group_public_keys.clone(),
+            ttc_group_public_keys: self.ttc_group_public_keys.clone(),
         }
     }
 }
@@ -141,14 +142,13 @@ impl DoubleSpendChallenge {
     /// proven one.
     pub fn is_proven(
         &self,
-        ttc_group_public_keys: &[Vec<u8>],
         mint_signing_keys: &[crate::briolette::token::TrustedKey],
         tickets: &crate::briolette::token::TicketTrust,
     ) -> bool {
         self.evidence.as_ref().map_or(false, |evidence| {
             evidence.basename == self.basename
                 && evidence
-                    .verify(ttc_group_public_keys, mint_signing_keys, tickets)
+                    .verify(mint_signing_keys, tickets)
                     .map_or(false, |pseudonym| pseudonym == self.pseudonym)
         })
     }

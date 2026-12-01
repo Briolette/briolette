@@ -82,8 +82,9 @@ message TrustBundle {
   // This does not necessarily change upon revocation.  Even if a member private key (v0)
   // is compromised, it will be unable to collect tickets as it will need to prove it isn't
   // the abusive device or go through re-issuance to get a new network access credential.
-  // However, there are reasons to move wallets to new group keys, and this enables it.
-  repeated bytes ttc_group_public_keys = 1;
+  // However, there are reasons to move wallets to new group keys, and this enables it:
+  // a retired group stays listed, with its retirement time, while its tickets last.
+  repeated briolette.token.TrustedKey ttc_group_public_keys = 13;
   // Enable key rotation on epoch signatures.
   repeated bytes epoch_signing_keys = 2;
   // The coin mint keys.
@@ -101,11 +102,11 @@ message TrustBundle {
   // their lifetimes; wallets refuse a bundle that doesn't hold to that.
   repeated briolette.token.TicketClass ticket_classes = 9;
   // The groups of the treasuries that issue ticket tokens.
-  repeated bytes treasury_group_public_keys = 10;
-  // 3 and 8 match ExtendedEpochData's retired fields. 4 held the coin mint
-  // keys before they had retirement dates. 11 is for the token schemas the
-  // network accepts.
-  reserved 3, 4, 8, 11;
+  repeated briolette.token.TrustedKey treasury_group_public_keys = 14;
+  // 3 and 8 match ExtendedEpochData's retired fields. 1, 4 and 10 held the
+  // TTC groups, coin mint keys and treasury groups before they had
+  // retirement dates. 11 is for the token schemas the network accepts.
+  reserved 1, 3, 4, 8, 10, 11;
 }
 
 // A challenge that identifies a double spender.
