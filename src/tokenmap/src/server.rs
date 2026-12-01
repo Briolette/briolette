@@ -161,6 +161,21 @@ impl BrioletteTokenMap {
                 abuse_detected: abuse_detected,
             });
         }
+        // A re-signed copy of a transfer moves the coin once: keep the copy
+        // that went further.
+        if let Some((idx, replace)) = token_resigned(&candidate, &entry.tokens) {
+            trace!("re-signed transfer, not a double spend");
+            let abuse_detected = entry.abuses.len() != 0;
+            if replace {
+                entry.tokens[idx] = candidate;
+                entry.last_update = now;
+                self.update_tokenmap_entry(&request.id, entry).await?;
+            }
+            return Ok(UpdateReply {
+                created: false,
+                abuse_detected: abuse_detected,
+            });
+        }
         // Now we check for splits.
         // If the candidate is not an extension, it must not be the first split.
         // It it is legitimate, then it is an unknown second split.
@@ -749,6 +764,39 @@ fn token_is_extension(candidate: &Token, tokens: &Vec<Token>) -> Option<usize> {
     return None;
 }
 
+/// The stored token that `candidate` differs from only by a re-signed copy of
+/// one transfer, which moves the coin once. ECDAA signatures are randomized,
+/// so a holder that signs the same transfer again (retrying a payment, say)
+/// makes a different signature. At the first entry where the two differ,
+/// they carry the same transfer, and at most one of them goes past it.
+/// Returns the stored token's index, and whether `candidate` replaces it:
+/// `candidate` goes past the re-signed entry and the stored token doesn't.
+///
+/// If both copies go past the re-signed entry, the coin was spent from each,
+/// and this returns None: the copies are a double spend.
+fn token_resigned(candidate: &Token, tokens: &[Token]) -> Option<(usize, bool)> {
+    for (index, token) in tokens.iter().enumerate() {
+        let Some(at) = token
+            .history
+            .iter()
+            .zip(&candidate.history)
+            .position(|(known, unknown)| !vec_utils::vec_equal(&known.signature, &unknown.signature))
+        else {
+            continue;
+        };
+        if token.history[at].transfer != candidate.history[at].transfer {
+            continue;
+        }
+        if candidate.history.len() == at + 1 {
+            return Some((index, false));
+        }
+        if token.history.len() == at + 1 {
+            return Some((index, true));
+        }
+    }
+    None
+}
+
 fn token_get_fork(candidate: &Token, tokens: &Vec<Token>) -> Option<(usize, usize)> {
     let mut best_fork: Option<(usize, usize)> = None;
     for (index, token) in tokens.iter().enumerate() {
@@ -1108,6 +1156,70 @@ mod tests {
         let signatures: Vec<_> = evidence.conflicting.iter().map(|h| h.signature.clone()).collect();
         assert_eq!(signatures, vec![b"sig-spender-to-a".to_vec(), b"sig-spender-to-b".to_vec()]);
         assert_eq!(evidence.prefix, None);
+    }
+
+    #[tokio::test]
+    async fn a_re_signed_transfer_is_a_double_spend_only_if_both_copies_move_on() {
+        let tokenmap = BrioletteTokenMap::new(&":memory:".to_string())
+            .await
+            .expect("in-memory tokenmap");
+        let payer = signed_ticket(b"cred-payer", 7);
+        let payee = signed_ticket(b"cred-payee", 11);
+        let next = signed_ticket(b"cred-next", 13);
+        tokenmap
+            .store_tickets_impl(&StoreTicketsRequest {
+                tickets: vec![payer.clone()],
+                nac: Some(tokenmap::LinkableSignature {
+                    signature: b"nac-payer".to_vec(),
+                    basename: vec![],
+                    group_public_key: vec![],
+                }),
+            })
+            .await
+            .expect("store tickets");
+        let base = transfer_to(
+            b"sig-base",
+            &payer,
+            vec![Tag {
+                value: Some(tag::Value::ValidUntil(9_999_999_999)),
+            }],
+        );
+        // The payer pays the payee, then signs the same payment again.
+        let copy = |signature: &[u8], onward: &[&[u8]]| {
+            let mut history = vec![transfer_to(signature, &payee, vec![])];
+            history.extend(onward.iter().map(|s| transfer_to(s, &next, vec![])));
+            Token {
+                linked: vec![payer.clone(), payee.clone(), next.clone()],
+                descriptor: Some(Descriptor::for_value(amt(1, 0))),
+                base: Some(base.clone()),
+                history,
+            }
+        };
+        let id = b"sig-base".to_vec();
+        let update = |token: Token| {
+            let request = UpdateRequest {
+                id: id.clone(),
+                token: Some(token),
+            };
+            let tokenmap = &tokenmap;
+            async move { tokenmap.update_impl(&request).await.expect("update") }
+        };
+        let stored = || async {
+            let entry = tokenmap.get_tokenmap_entry(id.clone()).await.unwrap().unwrap();
+            entry.tokens.iter().map(|t| t.history.len()).collect::<Vec<_>>()
+        };
+        assert!(update(copy(b"sig-first", &[])).await.created);
+        // A second copy is the same payment.
+        assert!(!update(copy(b"sig-second", &[])).await.abuse_detected);
+        assert_eq!(stored().await, vec![1]);
+        // The payee moves one copy on, which replaces the other.
+        assert!(!update(copy(b"sig-second", &[b"sig-onward"])).await.abuse_detected);
+        assert_eq!(stored().await, vec![2]);
+        // The copy left behind is still the same payment.
+        assert!(!update(copy(b"sig-first", &[])).await.abuse_detected);
+        assert_eq!(stored().await, vec![2]);
+        // Moving the other copy on too spends the coin twice.
+        assert!(update(copy(b"sig-first", &[b"sig-again"])).await.abuse_detected);
     }
 
     #[test]
