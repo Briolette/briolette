@@ -106,12 +106,12 @@ impl BrioletteTokenMap {
         &self,
         request: &UpdateRequest,
     ) -> Result<UpdateReply, BrioletteError> {
-        if request.id.len() == 0 || request.token.is_none() {
-            return Err(BrioletteError {
-                code: BrioletteErrorCode::InvalidMissingFields.into(),
-            });
-        }
-        let candidate = request.token.clone().unwrap();
+        let missing = BrioletteError {
+            code: BrioletteErrorCode::InvalidMissingFields.into(),
+        };
+        let Some(candidate) = request.token.clone().filter(|_| !request.id.is_empty()) else {
+            return Err(missing);
+        };
         if candidate.effective_amount().is_none() {
             return Err(BrioletteError {
                 code: BrioletteErrorCode::InvalidAmountType.into(),
@@ -121,7 +121,7 @@ impl BrioletteTokenMap {
         let maybe_entry: Option<tokenmap::Entry> =
             self.get_tokenmap_entry(request.id.clone()).await?;
         trace!("Entry found: {:?}", maybe_entry);
-        if maybe_entry.is_none() {
+        let Some(mut entry) = maybe_entry else {
             self.create_tokenmap_entry(request.id.clone(), candidate)
                 .await?;
             trace!("Token inserted!");
@@ -129,9 +129,8 @@ impl BrioletteTokenMap {
                 created: true,
                 abuse_detected: false,
             });
-        }
+        };
         let now = Utc::now().timestamp() as u64;
-        let mut entry = maybe_entry.unwrap();
         // It gets more interesting here:
         // 1. For each token in the entry, check if there is a shared history with the supplied token.
         // 2. If the history overlaps and the token extends it, then replace that token and update the entry.
@@ -192,44 +191,45 @@ impl BrioletteTokenMap {
             // TODO: we don't capture this state in token_is_second_split().
             abuse_type: tokenmap::AbuseType::DoubleSpend.into(),
         };
+        // The token's ValidUntil tag, if its base has one; 0 if not.
         let token_expiry = entry.tokens[0]
             .base
             .as_ref()
-            .unwrap()
-            .transfer
-            .as_ref()
-            .unwrap()
-            .tags
-            .iter()
-            .map(|tag| match tag.value {
-                Some(token::tag::Value::ValidUntil(ts)) => ts,
-                _ => 0,
+            .and_then(|b| b.transfer.as_ref())
+            .and_then(|t| {
+                t.tags.iter().find_map(|tag| match tag.value {
+                    Some(token::tag::Value::ValidUntil(ts)) if ts != 0 => Some(ts),
+                    _ => None,
+                })
             })
-            .find(|&ts| ts != 0);
+            .unwrap_or(0);
         let ds_history = &entry.tokens[token_index].history[history_index];
-        let prev_history;
-        if history_index == 0 {
-            prev_history = entry.tokens[token_index].base.as_ref().unwrap();
+        let prev_history = if history_index == 0 {
+            entry.tokens[token_index].base.as_ref().ok_or(missing)?
         } else {
-            prev_history = &entry.tokens[token_index].history[history_index - 1];
-        }
+            &entry.tokens[token_index].history[history_index - 1]
+        };
 
         // History entry i is signed by the holder of the ticket named as the
         // recipient of the entry before it (or of the base), so that ticket
         // identifies the double spender. Its stored NAC signature links back
         // to the ticket request.
+        let invalid_ticket = BrioletteError {
+            code: BrioletteErrorCode::InvalidTicketToken.into(),
+        };
         let ticket = double_spender_ticket(&candidate, &entry.tokens[token_index], prev_history)
-            .ok_or(BrioletteError {
-                code: BrioletteErrorCode::InvalidTicketToken.into(),
-            })?;
-        let ticket_data = ticket.descriptor.as_ref().and_then(|d| d.ticket()).unwrap();
-        let holder = ticket.ticket_holder().unwrap();
-        let nac_sig = self.get_ticket_signature(holder).await?;
-        if nac_sig.is_none() {
+            .ok_or(invalid_ticket.clone())?;
+        let ticket_data = ticket
+            .descriptor
+            .as_ref()
+            .and_then(|d| d.ticket())
+            .ok_or(invalid_ticket.clone())?;
+        let holder = ticket.ticket_holder().ok_or(invalid_ticket)?;
+        let Some(nac_sig) = self.get_ticket_signature(holder).await? else {
             return Err(BrioletteError {
                 code: BrioletteErrorCode::TicketSignatureMissing.into(),
             });
-        }
+        };
 
         // Revoke the groups of every unexpired ticket from the double
         // spender's linked ticket requests: those with the same NAC
@@ -238,7 +238,7 @@ impl BrioletteTokenMap {
         // is the stronger option.
         let ticket_expiration = ticket.ticket_expires_on().unwrap_or(0);
         let mut groups = self
-            .linked_ticket_groups(nac_sig.as_ref().unwrap(), now)
+            .linked_ticket_groups(&nac_sig, now)
             .await?;
         if !groups.iter().any(|g| g.number == ticket_data.group_number) {
             groups.push(tokenmap::Group {
@@ -249,14 +249,14 @@ impl BrioletteTokenMap {
         // TODO: Should we not add a new entry if abuses.len() > 0?
         let revocation_data = tokenmap::RevocationData {
             timestamp: now,
-            nac: nac_sig,
+            nac: Some(nac_sig),
             ttc: Some(tokenmap::LinkableSignature {
                 signature: ds_history.signature.clone(),
                 basename: prev_history.signature.clone(),
                 group_public_key: vec![], // Add these at start up
             }),
             token_id: request.id.clone(),
-            token_expiry: token_expiry.unwrap(),
+            token_expiry,
             groups,
             abuse: tokenmap::AbuseType::DoubleSpend.into(),
             evidence: Some(double_spend_evidence(&candidate, &entry.tokens, history_index)),
@@ -554,17 +554,15 @@ impl BrioletteTokenMap {
         &self,
         request: &StoreTicketsRequest,
     ) -> Result<StoreTicketsReply, BrioletteError> {
-        if request.tickets.len() == 0 || request.nac.is_none() {
+        let Some(nac) = request
+            .nac
+            .clone()
+            .filter(|n| !n.signature.is_empty() && !request.tickets.is_empty())
+        else {
             return Err(BrioletteError {
                 code: BrioletteErrorCode::InvalidMissingFields.into(),
             });
-        }
-        let nac = request.nac.clone().unwrap();
-        if nac.signature.len() == 0 {
-            return Err(BrioletteError {
-                code: BrioletteErrorCode::InvalidMissingFields.into(),
-            });
-        }
+        };
         for ticket in request.tickets.iter() {
             self.insert_ticket(ticket, nac.clone()).await?;
         }
@@ -576,12 +574,12 @@ impl BrioletteTokenMap {
         &self,
         request: &RevocationDataRequest,
     ) -> Result<RevocationDataReply, BrioletteError> {
-        if request.select.is_none() {
+        let Some(select) = request.select.as_ref() else {
             return Err(BrioletteError {
                 code: BrioletteErrorCode::InvalidMissingFields.into(),
             });
-        }
-        match request.select.as_ref().unwrap() {
+        };
+        match select {
             tokenmap::revocation_data_request::Select::Id(id) => {
                 if id.len() == 0 {
                     return Err(BrioletteError {
@@ -613,14 +611,14 @@ impl BrioletteTokenMap {
             });
         }
         let rde = self.get_revocation_data(&request.id).await?;
-        if rde.len() == 0 {
+        let Some((data, created_on)) = rde.first().and_then(|e| Some((e.data.clone()?, e.created_on)))
+        else {
             return Err(BrioletteError {
                 code: BrioletteErrorCode::RevocationNotFound.into(),
             });
-        }
+        };
         // Let's add it to the archive, then delete it from revocation.
-        self.insert_archive_data(&request.id, rde[0].data.clone().unwrap(), rde[0].created_on)
-            .await?;
+        self.insert_archive_data(&request.id, data, created_on).await?;
         return Ok(ArchiveReply {});
     }
 }
@@ -1108,6 +1106,60 @@ mod tests {
         let signatures: Vec<_> = evidence.conflicting.iter().map(|h| h.signature.clone()).collect();
         assert_eq!(signatures, vec![b"sig-spender-to-a".to_vec(), b"sig-spender-to-b".to_vec()]);
         assert_eq!(evidence.prefix, None);
+    }
+
+    #[tokio::test]
+    async fn a_double_spend_is_recorded_or_refused_without_panicking() {
+        let tokenmap = BrioletteTokenMap::new(&":memory:".to_string())
+            .await
+            .expect("in-memory tokenmap");
+        let spender = signed_ticket(b"cred-spender", 7);
+        let payee_a = signed_ticket(b"cred-payee-a", 11);
+        let payee_b = signed_ticket(b"cred-payee-b", 13);
+        tokenmap
+            .store_tickets_impl(&StoreTicketsRequest {
+                tickets: vec![spender.clone()],
+                nac: Some(tokenmap::LinkableSignature {
+                    signature: b"nac-spender".to_vec(),
+                    basename: vec![],
+                    group_public_key: vec![],
+                }),
+            })
+            .await
+            .expect("store tickets");
+        // Coins minted without a ValidUntil tag, to the spender's ticket or
+        // to a token that names the spender's credential but isn't a ticket.
+        let paid = |base: &[u8], spender: &Token, signature: &[u8], payee: &Token| {
+            UpdateRequest {
+                id: base.to_vec(),
+                token: Some(Token {
+                    linked: vec![spender.clone(), payee.clone()],
+                    descriptor: Some(Descriptor::for_value(amt(1, 0))),
+                    base: Some(transfer_to(base, spender, vec![])),
+                    history: vec![transfer_to(signature, payee, vec![])],
+                }),
+            }
+        };
+        let update = |request| {
+            let tokenmap = &tokenmap;
+            async move { tokenmap.update_impl(&request).await }
+        };
+        update(paid(b"base-1", &spender, b"to-a", &payee_a)).await.expect("first spend");
+        let second = update(paid(b"base-1", &spender, b"to-b", &payee_b)).await;
+        assert!(second.expect("second spend").abuse_detected);
+        let reply = tokenmap
+            .revocation_data_impl(&RevocationDataRequest {
+                select: Some(tokenmap::revocation_data_request::Select::Id(b"base-1".to_vec())),
+            })
+            .await
+            .expect("revocation data");
+        assert_eq!(reply.entries[0].data.as_ref().unwrap().token_expiry, 0);
+
+        let mut not_a_ticket = spender.clone();
+        not_a_ticket.descriptor = Some(Descriptor::for_value(amt(1, 0)));
+        update(paid(b"base-2", &not_a_ticket, b"to-a", &payee_a)).await.expect("first spend");
+        let err = update(paid(b"base-2", &not_a_ticket, b"to-b", &payee_b)).await.unwrap_err();
+        assert_eq!(err.code, BrioletteErrorCode::InvalidTicketToken as i32);
     }
 
     #[test]
