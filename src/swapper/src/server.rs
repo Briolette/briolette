@@ -21,13 +21,24 @@ use briolette_proto::briolette::{Error as BrioletteError, ErrorCode as Briolette
 use briolette_wallet::{Wallet, WalletData};
 use log::*;
 use prost::Message;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 #[derive(Debug, Clone)]
 pub struct BrioletteSwapper {
     ticket: Token,
     wallet: Arc<RwLock<WalletData>>,
 }
+/// Reads `lock`. A lock is poisoned only by a panic while it is held, and
+/// none of the swapper's code panics, so a poisoned lock is read as is.
+fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Writes `lock`, as read() reads it.
+fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|e| e.into_inner())
+}
+
 impl BrioletteSwapper {
     pub async fn new(
         registrar_uri: String,
@@ -38,17 +49,19 @@ impl BrioletteSwapper {
         trace!("initializing wallet");
         let mut wd = WalletData::new(registrar_uri, clerk_uri, mint_uri, validate_uri)
             .map_err(|_| BrioletteErrorCode::InvalidMissingFields)?;
-        assert!(wd.initialize_keys(b"swapper-wallet-001"));
-        assert!(wd.initialize_credential().await);
-        assert!(wd.synchronize().await);
-        assert!(wd.get_tickets(2).await);
         // "Withdraw" from the mint
         // TODO: Make this dynamic, etc.
-        assert!(wd.withdraw(25).await);
-
-        assert!(wd.tickets.len() > 0);
+        let ready = wd.initialize_keys(b"swapper-wallet-001")
+            && wd.initialize_credential().await
+            && wd.synchronize().await
+            && wd.get_tickets(2).await
+            && wd.withdraw(25).await;
+        let Some(ticket) = wd.tickets.first().filter(|_| ready).cloned() else {
+            error!("the swapper's wallet couldn't register, synchronize, get tickets or withdraw");
+            return Err(BrioletteErrorCode::InvalidServerState);
+        };
         Ok(Self {
-            ticket: wd.tickets[0].clone().into(),
+            ticket: ticket.into(),
             wallet: Arc::new(RwLock::new(wd)),
         })
     }
@@ -85,7 +98,7 @@ impl BrioletteSwapper {
         let mut reply = SwapTokensReply::default();
         // Separate out the locked data since we only need the validate call.
         // TODO: Refactor the wallet data and services to avoid this.
-        let wallet_shell = self.wallet.read().unwrap().clone();
+        let wallet_shell = read(&self.wallet).clone();
         if wallet_shell.validate_tokens(&request.tokens.clone()).await {
             for token in request.tokens.iter() {
                 if token.history.is_empty() {
@@ -132,18 +145,13 @@ impl BrioletteSwapper {
                         });
                     }
                     // TODO: Handle being out of tokens and different values, whole and fractional
-                    if self
-                        .wallet
-                        .write()
-                        .unwrap()
-                        .transfer(effective.whole as u32, sender.clone().encode_to_vec())
-                        == true
-                    {
-                        let mut wallet = self.wallet.write().unwrap();
+                    let mut wallet = write(&self.wallet);
+                    if wallet.transfer(effective.whole as u32, sender.clone().encode_to_vec()) {
                         while let Some(pending) = wallet.pending_tokens.pop() {
-                            reply
-                                .tokens
-                                .push(Token::decode(pending.as_slice()).unwrap());
+                            match Token::decode(pending.as_slice()) {
+                                Ok(token) => reply.tokens.push(token),
+                                Err(e) => error!("dropping an undecodable pending token: {e}"),
+                            }
                         }
                     }
                 }
