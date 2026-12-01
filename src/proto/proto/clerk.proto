@@ -51,32 +51,43 @@ service Clerk {
 message EpochRequest {
   briolette.Version version = 1;
   uint64 known_epoch = 2;  // Last seen epoch
+  // The hash of the trust bundle the requester holds, if any. An update
+  // whose bundle has this hash leaves the bundle out.
+  bytes known_bundle_hash = 3;
 }
 
 message EpochReply {
   EpochUpdate update = 1;
 }
 
+// What changes each epoch, besides EpochData. EpochData commits to it by
+// hash.
 message ExtendedEpochData {
+  // Indicate how long the next epoch will be.
+  uint64 epoch_seconds = 5;
+  // Moved to TrustBundle: 1 (TTC group keys), 2 (epoch signing keys),
+  // 4 (mint signing keys), 6 (service map), 7 (group policies), 9 (ticket
+  // classes), 10 (treasury group keys). 3 held ticket signing keys, before
+  // tickets were tokens. 8 held double-spend challenges, which aren't
+  // published.
+  reserved 1, 2, 3, 4, 6, 7, 8, 9, 10;
+}
+
+// What the network trusts, which changes rarely: keys, groups and policies.
+// EpochData commits to it by hash, and an epoch update carries it only to a
+// requester that doesn't already hold it, so a change to the bundle is
+// signed, visible and rare.
+message TrustBundle {
   // Lists the current set of supported token transfer credential group public keys.
   // This does not necessarily change upon revocation.  Even if a member private key (v0)
   // is compromised, it will be unable to collect tickets as it will need to prove it isn't
   // the abusive device or go through re-issuance to get a new network access credential.
   // However, there are reasons to move wallets to new group keys, and this enables it.
-  //
-  // Simulation and active data collection will be required to understand how long effective
-  // propagation for a given deployment will take.
   repeated bytes ttc_group_public_keys = 1;
   // Enable key rotation on epoch signatures.
   repeated bytes epoch_signing_keys = 2;
-  // Ticket signing keys, before tickets were tokens.
-  reserved 3;
   // Enable management of trusted mints.
   repeated bytes mint_signing_keys = 4;
-  // Indicate how long the next epoch will be.
-  uint64 epoch_seconds = 5;
-  // TODO: Add trust bundle updates so key revocations, etc are not terrible.
-  // TODO: Add epoch key distribution to the registrar.
   // Add service URIs for failover, recovery registration, etc.
   briolette.ServiceMap service_map = 6;
   // The NAC groups whose members may request tickets, each with the lifetime
@@ -88,10 +99,9 @@ message ExtendedEpochData {
   repeated briolette.token.TicketClass ticket_classes = 9;
   // The groups of the treasuries that issue ticket tokens.
   repeated bytes treasury_group_public_keys = 10;
-  // Double-spend challenges aren't published here: the epoch generator passes
-  // them to the registrar, which closes each challenged NAC group in the same
-  // epoch and serves the challenges to rejoining devices (ChallengesCall).
-  reserved 8;
+  // 3 and 8 match ExtendedEpochData's retired fields. 11 is for the token
+  // schemas the network accepts.
+  reserved 3, 8, 11;
 }
 
 // A challenge that identifies a double spender.
@@ -144,6 +154,8 @@ message EpochData {
   bytes group_bitfield = 2;
   // For now, SHA256 of serialized ExtendedEpochData.
   bytes extended_epoch_data_hash = 3;
+  // SHA256 of the serialized TrustBundle in force for the epoch.
+  bytes trust_bundle_hash = 4;
 }
 
 message EpochUpdate {
@@ -154,6 +166,9 @@ message EpochUpdate {
   bytes epoch_signature = 4;
   // TODO: Factor out and use ECDSA recovery.
   bytes signing_key = 5;
+  // The trust bundle EpochData commits to. It is left out for a requester
+  // that already holds it (EpochRequest.known_bundle_hash).
+  TrustBundle trust_bundle = 6;
 }
 
 message AddEpochReply {};

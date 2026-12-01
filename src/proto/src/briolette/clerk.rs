@@ -27,7 +27,13 @@ pub trait EpochVerify {
 }
 
 impl EpochVerify for EpochUpdate {
+    /// Checks the signature over EpochData, that the extended data is the one
+    /// it commits to, and, if the update carries a trust bundle, that the
+    /// bundle is the one it commits to too.
     fn verify(&self, public_key_der: &Vec<u8>) -> Result<bool, BrioletteErrorCode> {
+        let (Some(data), Some(extended)) = (self.data.as_ref(), self.extended_data.as_ref()) else {
+            return Err(BrioletteErrorCode::InvalidMissingFields);
+        };
         let pk: PublicKey;
         if let Ok(maybe_pk) = PublicKey::from_public_key_der(public_key_der) {
             pk = maybe_pk;
@@ -35,25 +41,53 @@ impl EpochVerify for EpochUpdate {
             return Err(BrioletteErrorCode::UnparseablePublicKey);
         }
         let vk: VerifyingKey = pk.into();
-        if let Ok(signature) = Signature::try_from(self.epoch_signature.as_slice()) {
-            // Confirm signature over data
-            if let Ok(_r) = vk.verify(
-                self.data.as_ref().unwrap().encode_to_vec().as_slice(),
-                &signature,
-            ) {
-                // Confirm that the eed hash matches what was signed.
-                let eed_hash =
-                    Sha256::digest(self.extended_data.as_ref().unwrap().encode_to_vec()).to_vec();
-                if vec_utils::vec_equal(
-                    &eed_hash,
-                    &self.data.as_ref().unwrap().extended_epoch_data_hash,
-                ) == true
-                {
-                    return Ok(true);
-                }
+        let Ok(signature) = Signature::try_from(self.epoch_signature.as_slice()) else {
+            return Err(BrioletteErrorCode::InvalidEpochSignature);
+        };
+        // Confirm signature over data
+        if vk.verify(data.encode_to_vec().as_slice(), &signature).is_err() {
+            return Err(BrioletteErrorCode::InvalidEpochSignature);
+        }
+        // Confirm that the eed hash matches what was signed.
+        let eed_hash = Sha256::digest(extended.encode_to_vec()).to_vec();
+        if !vec_utils::vec_equal(&eed_hash, &data.extended_epoch_data_hash) {
+            return Err(BrioletteErrorCode::InvalidEpochSignature);
+        }
+        if let Some(bundle) = self.trust_bundle.as_ref() {
+            if bundle.hash() != data.trust_bundle_hash {
+                return Err(BrioletteErrorCode::InvalidEpochSignature);
             }
         }
-        Err(BrioletteErrorCode::InvalidEpochSignature)
+        Ok(true)
+    }
+}
+
+impl EpochUpdate {
+    /// The update for a requester that holds the trust bundle with hash
+    /// `bundle_hash`: without the bundle, if it is the one the epoch commits
+    /// to.
+    pub fn for_bundle_holder(&self, bundle_hash: &[u8]) -> EpochUpdate {
+        let mut update = self.clone();
+        let committed = update.data.as_ref().map(|d| d.trust_bundle_hash.as_slice());
+        if !bundle_hash.is_empty() && committed == Some(bundle_hash) {
+            update.trust_bundle = None;
+        }
+        update
+    }
+}
+
+impl TrustBundle {
+    /// The bundle's hash, which EpochData commits to.
+    pub fn hash(&self) -> Vec<u8> {
+        Sha256::digest(self.encode_to_vec()).to_vec()
+    }
+
+    /// What the bundle trusts for ticket tokens.
+    pub fn ticket_trust(&self) -> crate::briolette::token::TicketTrust {
+        crate::briolette::token::TicketTrust {
+            classes: self.ticket_classes.clone(),
+            treasury_group_public_keys: self.treasury_group_public_keys.clone(),
+        }
     }
 }
 
@@ -83,12 +117,71 @@ impl DoubleSpendChallenge {
     }
 }
 
-impl ExtendedEpochData {
-    /// What the epoch trusts for ticket tokens.
-    pub fn ticket_trust(&self) -> crate::briolette::token::TicketTrust {
-        crate::briolette::token::TicketTrust {
-            classes: self.ticket_classes.clone(),
-            treasury_group_public_keys: self.treasury_group_public_keys.clone(),
+#[cfg(test)]
+mod bundle_tests {
+    use super::*;
+    use p256::ecdsa::signature::Signer;
+    use p256::ecdsa::SigningKey;
+    use p256::pkcs8::EncodePublicKey;
+    use rand::rngs::OsRng;
+
+    /// An epoch update committing to `bundle`, signed by `key`.
+    fn signed(key: &SigningKey, bundle: &TrustBundle) -> EpochUpdate {
+        let extended = ExtendedEpochData {
+            epoch_seconds: 86400,
+        };
+        let data = EpochData {
+            epoch: 1,
+            extended_epoch_data_hash: Sha256::digest(extended.encode_to_vec()).to_vec(),
+            trust_bundle_hash: bundle.hash(),
+            ..Default::default()
+        };
+        let signature: Signature = key.sign(&data.encode_to_vec());
+        EpochUpdate {
+            epoch_signature: signature.to_vec(),
+            data: Some(data),
+            extended_data: Some(extended),
+            trust_bundle: Some(bundle.clone()),
+            ..Default::default()
         }
+    }
+
+    fn der(key: &SigningKey) -> Vec<u8> {
+        key.verifying_key().to_public_key_der().unwrap().as_bytes().to_vec()
+    }
+
+    fn bundle() -> TrustBundle {
+        TrustBundle {
+            mint_signing_keys: vec![b"mint".to_vec()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_update_must_carry_the_bundle_it_commits_to() {
+        let key = SigningKey::random(&mut OsRng);
+        let update = signed(&key, &bundle());
+        assert_eq!(update.verify(&der(&key)), Ok(true));
+        // Without the bundle, the signature still checks.
+        let mut without = update.clone();
+        without.trust_bundle = None;
+        assert_eq!(without.verify(&der(&key)), Ok(true));
+        // Another bundle doesn't.
+        let mut swapped = update.clone();
+        swapped.trust_bundle.as_mut().unwrap().mint_signing_keys.push(b"another".to_vec());
+        assert_eq!(swapped.verify(&der(&key)), Err(BrioletteErrorCode::InvalidEpochSignature));
+        // Nor does a missing part.
+        let mut no_data = update.clone();
+        no_data.data = None;
+        assert_eq!(no_data.verify(&der(&key)), Err(BrioletteErrorCode::InvalidMissingFields));
+    }
+
+    #[test]
+    fn a_holder_of_the_bundle_gets_the_update_without_it() {
+        let update = signed(&SigningKey::random(&mut OsRng), &bundle());
+        assert_eq!(update.for_bundle_holder(&bundle().hash()).trust_bundle, None);
+        assert_eq!(update.for_bundle_holder(b"another").trust_bundle, Some(bundle()));
+        assert_eq!(update.for_bundle_holder(b"").trust_bundle, Some(bundle()));
+        assert_eq!(update.for_bundle_holder(&bundle().hash()).data, update.data);
     }
 }

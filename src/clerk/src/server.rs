@@ -157,10 +157,14 @@ impl BrioletteClerk {
                 code: BrioletteErrorCode::InvalidServerState.into(),
             });
         }
-        // Check if the NAC and TTC group public keys are in our
-        // trusted stack (in EpochUpdate::ExtendedEpochData.
-        let eed = eu.clone().unwrap().extended_data.unwrap();
-        if eed.ttc_group_public_keys.contains(&request.ttc_public_key) == false {
+        // Check if the NAC and TTC group public keys are in our trusted
+        // stack (the epoch's trust bundle).
+        let Some(bundle) = eu.clone().unwrap().trust_bundle else {
+            return Err(BrioletteError {
+                code: BrioletteErrorCode::InvalidServerState.into(),
+            });
+        };
+        if bundle.ttc_group_public_keys.contains(&request.ttc_public_key) == false {
             return Err(BrioletteError {
                 code: BrioletteErrorCode::UnknownTokenTransferGroupPublicKey.into(),
             });
@@ -168,7 +172,7 @@ impl BrioletteClerk {
         // Only NAC groups listed in the epoch may request tickets, and each
         // gets its own ticket lifetime.
         let Some(lifetime) =
-            ticket_lifetime_for_nac_group(&eed.group_policies, &request.nac_public_key)
+            ticket_lifetime_for_nac_group(&bundle.group_policies, &request.nac_public_key)
         else {
             trace!("ticket request from a NAC group the epoch doesn't list");
             return Err(BrioletteError {
@@ -288,8 +292,10 @@ impl BrioletteClerk {
             });
         }
 
+        // The clerk serves the trust bundle, so a new epoch must carry it.
         if !request.data.is_some()
             || !request.extended_data.is_some()
+            || !request.trust_bundle.is_some()
             || request.epoch_signature.len() == 0
             || request.signing_key.len() == 0
         {
@@ -330,13 +336,14 @@ impl BrioletteClerk {
             });
         }
 
-        // Send the update only if the known_epoch is older than the current epoch.
+        // Send the update only if the known_epoch is older than the current
+        // epoch, and its trust bundle only if the requester doesn't hold it.
         let mut reply = EpochReply::default();
         if let Some(eu) = self.epoch_update.read().unwrap().clone() {
             let euc = eu.clone();
             let data = euc.data.unwrap();
             if request.known_epoch < data.epoch {
-                reply.update = Some(eu);
+                reply.update = Some(eu.for_bundle_holder(&request.known_bundle_hash));
             }
         } else {
             return Err(BrioletteError {
@@ -427,14 +434,14 @@ fn ticket_lifetime_for_nac_group(
 mod tests {
     use super::*;
     use briolette_proto::briolette::clerk::{
-        EpochData, ExtendedEpochData, TicketRequest, TicketRequests,
+        EpochData, ExtendedEpochData, TicketRequest, TicketRequests, TrustBundle,
     };
     use p256::SecretKey;
     use rand_core::OsRng;
 
     fn clerk_with(policies: Vec<GroupPolicy>, ttc_gpk: &[u8]) -> BrioletteClerk {
         let epoch_key = SecretKey::random(&mut OsRng);
-        let extended_data = ExtendedEpochData {
+        let bundle = TrustBundle {
             ttc_group_public_keys: vec![ttc_gpk.to_vec()],
             group_policies: policies,
             ..Default::default()
@@ -443,12 +450,43 @@ mod tests {
             ticket_dir: std::env::temp_dir().join("briolette-clerk-tests-no-stock"),
             epoch_verifying_key: epoch_key.public_key().into(),
             epoch_update: Arc::new(RwLock::new(Some(EpochUpdate {
-                data: Some(EpochData::default()),
-                extended_data: Some(extended_data),
+                data: Some(EpochData {
+                    epoch: 100,
+                    trust_bundle_hash: bundle.hash(),
+                    ..Default::default()
+                }),
+                extended_data: Some(ExtendedEpochData::default()),
+                trust_bundle: Some(bundle),
                 ..Default::default()
             }))),
             tokenmap_uri: Uri::from_static("http://[::1]:1"),
         }
+    }
+
+    #[test]
+    fn an_epoch_carries_its_bundle_only_to_those_without_it() {
+        let clerk = clerk_with(vec![], b"ttc-group");
+        let held = clerk.epoch_update.read().unwrap().clone().unwrap();
+        let hash = held.data.as_ref().unwrap().trust_bundle_hash.clone();
+        let get = |known_epoch, known_bundle_hash: &[u8]| {
+            clerk
+                .get_epoch_impl(&EpochRequest {
+                    known_epoch,
+                    known_bundle_hash: known_bundle_hash.to_vec(),
+                    ..Default::default()
+                })
+                .unwrap()
+                .update
+        };
+        // A requester without the bundle, or with another one, gets it.
+        assert_eq!(get(0, b""), Some(held.clone()));
+        assert_eq!(get(0, b"another bundle"), Some(held.clone()));
+        // One that holds it gets the epoch alone.
+        let without = get(0, &hash).unwrap();
+        assert_eq!(without.trust_bundle, None);
+        assert_eq!(without.data, held.data);
+        // One that is current gets nothing.
+        assert_eq!(get(100, b""), None);
     }
 
     #[test]

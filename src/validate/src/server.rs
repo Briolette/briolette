@@ -37,14 +37,14 @@ pub struct BrioletteValidate {
 impl BrioletteValidate {
     pub async fn new(epoch_update: &EpochUpdate) -> Result<Self, BrioletteErrorCode> {
         // TODO -- move the service mtch to proto lib
-        let extended_data;
-        if let Some(ed) = &epoch_update.extended_data {
-            extended_data = ed.clone();
+        let bundle;
+        if let Some(b) = &epoch_update.trust_bundle {
+            bundle = b.clone();
         } else {
-            error!("EpochUpdate does not contain the required extended data field!");
+            error!("EpochUpdate does not contain the required trust bundle!");
             return Err(BrioletteErrorCode::InvalidMissingFields.into());
         }
-        let tokenmap_uri = extended_data.service_map.get(ServiceName::Tokenmap);
+        let tokenmap_uri = bundle.service_map.get(ServiceName::Tokenmap);
         if tokenmap_uri.is_empty() {
             error!("EpochUpdate does not contain the tokenmap URI!");
             error!("EpochUpdate: {:?}", epoch_update);
@@ -76,19 +76,20 @@ impl BrioletteValidate {
         }
         // 3. Verify each token
         // Grab the reader lock on the EpochUpdate, but clone the ED so we don't need to keep it.
-        // It is a precondition that the stored EpochUpdate has extended data.
-        let extended_data = self
+        // It is a precondition that the stored EpochUpdate has its trust
+        // bundle (new() checks it).
+        let bundle = self
             .epoch_update
             .read()
             .unwrap()
-            .extended_data
+            .trust_bundle
             .clone()
             .unwrap();
-        let tickets = extended_data.ticket_trust();
+        let tickets = bundle.ticket_trust();
         for token in request.tokens.iter() {
             token.verify(
-                &extended_data.ttc_group_public_keys[0],
-                &extended_data.mint_signing_keys,
+                &bundle.ttc_group_public_keys[0],
+                &bundle.mint_signing_keys,
                 &tickets,
             )?;
         }

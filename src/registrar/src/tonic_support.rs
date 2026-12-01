@@ -62,8 +62,9 @@ impl Registrar for BrioletteRegistrar {
         request: Request<NacGroupsRequest>,
     ) -> Result<Response<NacGroupsReply>, Status> {
         // The keys for checking challenge evidence come from the trusted
-        // epoch, if it is signed by the epoch key. Without them, no challenge
-        // is proven and no group is replaced.
+        // epoch's trust bundle, if the epoch is signed by the epoch key and
+        // carries its bundle. Without them, no challenge is proven and no
+        // group is replaced.
         let request = request.into_inner();
         let epoch_key = self
             .epoch_public_key_path
@@ -71,11 +72,9 @@ impl Registrar for BrioletteRegistrar {
             .and_then(|p| std::fs::read(p).ok());
         let trusted = match (&request.trusted_epoch, epoch_key) {
             (Some(epoch), Some(key))
-                if epoch.data.is_some()
-                    && epoch.extended_data.is_some()
-                    && epoch.verify(&key).is_ok() =>
+                if epoch.trust_bundle.is_some() && epoch.verify(&key).is_ok() =>
             {
-                epoch.extended_data.clone()
+                epoch.trust_bundle.clone()
             }
             _ => None,
         }

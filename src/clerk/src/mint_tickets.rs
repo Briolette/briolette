@@ -57,12 +57,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into_inner()
         .update
         .ok_or("the clerk has no epoch yet")?;
-    let (data, extended) = (
+    let (data, bundle) = (
         update.data.ok_or("the epoch has no data")?,
-        update.extended_data.ok_or("the epoch has no extended data")?,
+        update.trust_bundle.ok_or("the epoch has no trust bundle")?,
     );
     let groups = group_bitfield::usable_groups(&data.group_bitfield);
-    for class in &extended.ticket_classes {
+    for class in &bundle.ticket_classes {
         match tickets::mint_stock(&args.ticket_dir, class.lifetime, data.epoch, &groups, args.count)
         {
             Ok(minted) => info!(
