@@ -816,35 +816,32 @@ impl Wallet for WalletData {
             warn!("transfer() called with insufficient tokens");
             return false;
         }
-        if let Ok(ticket) = token::Token::decode(recipient.as_slice()) {
-            if self.ticket_group_revoked(&ticket) {
-                warn!("transfer() refused: the recipient's ticket group is revoked");
+        let Ok(ticket) = token::Token::decode(recipient.as_slice()) else {
+            warn!("transfer() refused: the recipient isn't a ticket token");
+            return false;
+        };
+        if self.ticket_group_revoked(&ticket) {
+            warn!("transfer() refused: the recipient's ticket group is revoked");
+            return false;
+        }
+        // Sign the last `amount` tokens, newest first, and move them to
+        // pending only if every one signs, so a failure gives up no token.
+        let first = self.tokens.len() - amount as usize;
+        let mut signed = vec![];
+        for token_entry in self.tokens[first..].iter().rev() {
+            let Ok(mut token) = token::Token::decode(token_entry.token.as_slice()) else {
+                error!("failed to decode internally stored token: {:?}", token_entry);
+                return false;
+            };
+            if let Err(e) = token.transfer(&ticket, self.transfer_credential.secret_key.clone()) {
+                error!("transfer() failed to sign token transfer: {:?}", e);
                 return false;
             }
-            let mut tx_amt = amount;
-            while let Some(token_entry) = self.tokens.pop() {
-                if tx_amt == 0 {
-                    break;
-                }
-                tx_amt -= 1;
-                if let Ok(mut token) = token::Token::decode(token_entry.token.as_slice()) {
-                    if let Err(e) =
-                        token.transfer(&ticket, self.transfer_credential.secret_key.clone())
-                    {
-                        error!("transfer() failed to sign token transfer: {:?}", e);
-                        return false;
-                    }
-                    trace!("token transfer complete: {:?}", token.clone());
-                    self.pending_tokens.push(token.encode_to_vec());
-                } else {
-                    error!(
-                        "failed to decode internally stored token: {:?}",
-                        token_entry.clone()
-                    );
-                    return false;
-                }
-            }
+            trace!("token transfer complete: {:?}", token);
+            signed.push(token.encode_to_vec());
         }
+        self.tokens.truncate(first);
+        self.pending_tokens.extend(signed);
         return true;
     }
 
@@ -1345,6 +1342,24 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_transfer_gives_up_no_token() {
+        let mut wd = wallet_revoking(7);
+        wd.tokens.push(TokenEntry::default());
+        wd.tokens.push(TokenEntry::default());
+        // Neither token can be signed: it has no base.
+        let recipient = ticket_in_group(b"payee", 8).encode_to_vec();
+        assert!(!wd.transfer(1, recipient.clone()));
+        assert_eq!(wd.tokens.len(), 2);
+        assert!(wd.pending_tokens.is_empty());
+        assert!(!wd.transfer(2, recipient));
+        assert_eq!(wd.tokens.len(), 2);
+        assert!(wd.pending_tokens.is_empty());
+        // Nor does a recipient that isn't a ticket token.
+        assert!(!wd.transfer(1, b"not a ticket".to_vec()));
+        assert_eq!(wd.tokens.len(), 2);
+    }
+
+    #[test]
     fn transfer_refuses_a_recipient_in_a_revoked_group() {
         let mut wd = wallet_revoking(7);
         wd.tokens.push(TokenEntry::default());
@@ -1506,6 +1521,7 @@ mod tests {
         let destination_addr = destination.encode_to_vec();
         assert_eq!(wd.transfer(2, destination_addr), true);
         assert_eq!(wd.pending_tokens.len(), 2);
+        assert_eq!(wd.tokens.len(), 8);
         let t = token::Token::decode(wd.pending_tokens[0].as_slice()).unwrap();
         // A coin with its base and one transfer is about 2099 bytes: it
         // carries its two ticket tokens, each with its treasury's credential
