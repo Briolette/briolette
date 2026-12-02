@@ -158,9 +158,11 @@ fn verify_chain(
             Certificate::from_der(d).map_err(|e| chain_err(format!("cert[{i}] parse failed: {e}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let last = ders.last().unwrap();
+    let (Some(last), Some(last_cert)) = (ders.last(), certs.last()) else {
+        return Err(chain_err("empty certificate chain"));
+    };
     if !roots.iter().any(|r| r == last) {
-        let issuer = &certs.last().unwrap().tbs_certificate.issuer;
+        let issuer = &last_cert.tbs_certificate.issuer;
         let root = roots
             .iter()
             .filter_map(|r| Certificate::from_der(r).ok())

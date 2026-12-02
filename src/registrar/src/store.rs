@@ -69,6 +69,8 @@ pub struct Store {
     conn: Mutex<Connection>,
 }
 
+// For tests: a store in memory.
+#[cfg(test)]
 impl Default for Store {
     fn default() -> Self {
         Store::open(":memory:").expect("in-memory registrar store")
@@ -117,8 +119,15 @@ impl Store {
         })
     }
 
+    /// The connection. A mutex is poisoned only by a panic while it is
+    /// held, and none of the store's code panics, so a poisoned one is used
+    /// as is.
+    fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn device(&self, identity: &DeviceIdentity) -> rusqlite::Result<Option<Device>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let device = conn
             .query_row(
                 "SELECT ttc_public_key, ttc_credential, evicted FROM devices
@@ -157,7 +166,7 @@ impl Store {
         nac_group: &[u8],
         now: u64,
     ) -> rusqlite::Result<bool> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.conn();
         let tx = conn.transaction()?;
         let added = tx.execute(
             "INSERT OR IGNORE INTO devices
@@ -184,7 +193,7 @@ impl Store {
         nac_group: &[u8],
         now: u64,
     ) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
+        self.conn().execute(
             "INSERT INTO device_groups (identity_kind, identity, nac_group, joined_on)
              VALUES (?1, ?2, ?3, ?4)",
             params![identity.kind as i64, identity.id, nac_group, now],
@@ -193,7 +202,7 @@ impl Store {
     }
 
     pub fn evict(&self, identity: &DeviceIdentity) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
+        self.conn().execute(
             "UPDATE devices SET evicted = 1 WHERE identity_kind = ?1 AND identity = ?2",
             params![identity.kind as i64, identity.id],
         )?;
@@ -208,7 +217,7 @@ impl Store {
         seed: &IssuerKeys,
         now: u64,
     ) -> rusqlite::Result<IssuerKeys> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         conn.execute(
             "INSERT INTO nac_groups (group_public_key, secret_key, level, opened_on)
              SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS
@@ -236,7 +245,7 @@ impl Store {
         keys: &IssuerKeys,
         now: u64,
     ) -> rusqlite::Result<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute(
             "UPDATE nac_groups SET closed_on = ?2 WHERE level = ?1 AND closed_on IS NULL",
@@ -253,7 +262,7 @@ impl Store {
     /// The NAC groups with this public key, one per security level it
     /// served.
     pub fn groups(&self, group_public_key: &[u8]) -> rusqlite::Result<Vec<NacGroup>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT secret_key, level, closed_on IS NULL FROM nac_groups
              WHERE group_public_key = ?1",
@@ -275,9 +284,7 @@ impl Store {
     }
 
     pub fn has_challenge(&self, basename: &[u8]) -> rusqlite::Result<bool> {
-        self.conn
-            .lock()
-            .unwrap()
+        self.conn()
             .query_row(
                 "SELECT 1 FROM challenges WHERE basename = ?1",
                 params![basename],
@@ -288,7 +295,7 @@ impl Store {
     }
 
     pub fn add_challenge(&self, challenge: &DoubleSpendChallenge, now: u64) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
+        self.conn().execute(
             "INSERT OR IGNORE INTO challenges (basename, nac_group, challenge, recorded_on)
              VALUES (?1, ?2, ?3, ?4)",
             params![
@@ -304,7 +311,7 @@ impl Store {
     /// The challenges on any of `nac_groups`, in the order they were
     /// recorded.
     pub fn challenges(&self, nac_groups: &[Vec<u8>]) -> rusqlite::Result<Vec<DoubleSpendChallenge>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let mut stmt =
             conn.prepare("SELECT nac_group, challenge FROM challenges ORDER BY rowid")?;
         let rows: Vec<(Vec<u8>, Vec<u8>)> = stmt
