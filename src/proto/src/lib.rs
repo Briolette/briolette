@@ -105,7 +105,7 @@ pub trait BrioletteClientHelper: Sized {
     // Add support for the socket://localhost URI scheme and authority which
     // enables easy switching between UNIX domain sockets and TCP.
     async fn multiconnect(uri: &http::Uri) -> Result<Box<Self>, tonic::transport::Error> {
-        let tonic_uri = tonic::transport::Uri::from_parts(uri.clone().into_parts()).unwrap();
+        let tonic_uri: tonic::transport::Uri = uri.clone();
         let channel = match tonic_uri.scheme_str() {
             Some("socket") => {
                 Endpoint::from(tonic_uri.clone())
@@ -119,12 +119,9 @@ pub trait BrioletteClientHelper: Sized {
             }.await,
             _ => Endpoint::from(uri.clone()).connect().await,
         };
-        if channel.is_ok() {
-            trace!("Client channel connection established");
-            Ok(Box::new(Self::new_wrapper(channel.unwrap())))
-        } else {
-            Err(channel.err().unwrap())
-        }
+        let channel = channel?;
+        trace!("Client channel connection established");
+        Ok(Box::new(Self::new_wrapper(channel)))
     }
 }
 

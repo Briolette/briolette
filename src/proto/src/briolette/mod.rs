@@ -20,8 +20,7 @@ use tonic::{Code, Status};
 /// Convert the response from *_impl to tonic::Status
 impl Into<Status> for Error {
     fn into(self) -> Status {
-        let mut buf = vec![];
-        self.encode(&mut buf).unwrap();
+        let buf = self.encode_to_vec();
         Status::with_details(
             Code::InvalidArgument,
             ErrorCode::try_from(self.code)
