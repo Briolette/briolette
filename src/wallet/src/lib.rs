@@ -1035,7 +1035,8 @@ mod tests {
             let ngpk = Path::new("../../data/registrar/nac_issuer.gpk");
             let tsk = Path::new("../../data/registrar/ttc_issuer.sk");
             let tgpk = Path::new("../../data/registrar/ttc_issuer.gpk");
-            let mut registrar = BrioletteRegistrar::new(true, nsk, ngpk, tsk, tgpk);
+            let mut registrar = BrioletteRegistrar::new(true, nsk, ngpk, tsk, tgpk)
+                .expect("registrar keys");
             // For checking the evidence in double-spend challenges.
             registrar.epoch_public_key_path = Some("../../data/clerk/epoch.pk".into());
 

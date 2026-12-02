@@ -207,8 +207,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .quiet(args.quiet)
         .verbosity(args.verbosity)
         .timestamp(stderrlog::Timestamp::Millisecond)
-        .init()
-        .unwrap();
+        .init()?;
 
     let mut level_keys = vec![];
     for (level, sk, gpk) in [
@@ -246,14 +245,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &args.token_transfer_credential_issuer_secret_key,
         &args.token_transfer_credential_issuer_group_public_key,
         &level_keys,
-    );
+    )?;
     registrar.require_attestation = args.require_attestation;
     registrar.attestation = attestation_policy(&args)?;
     registrar.store = Store::open(&args.database)?;
     registrar.epoch_public_key_path = Some(args.epoch_public_key.clone());
     tonic::transport::Server::builder()
         .add_service(RegistrarServer::new(registrar))
-        .serve(args.listen_address.parse().unwrap())
+        .serve(args.listen_address.parse()?)
         .await?;
     Ok(())
 }

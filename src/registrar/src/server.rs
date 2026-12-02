@@ -61,7 +61,8 @@ pub struct IssuerKeys {
     pub group_public_key: Vec<u8>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(Default))]
 pub struct BrioletteRegistrar {
     // In the future, an authorized hardware vendor may issue
     // the network credential to its hardware in the field.
@@ -126,16 +127,16 @@ impl BrioletteRegistrar {
                 }
                 // Attempt to update the supplied path with the new keys.
                 if !secret_key_file.as_os_str().is_empty() {
-                    briolette_proto::write_secret_file(secret_key_file, sk).unwrap_or_else(|_| {
-                        panic!(
-                            "could not write secret key to: {:?}/{:?}",
-                            std::env::current_dir().unwrap(),
-                            secret_key_file
-                        )
-                    });
+                    if let Err(e) = briolette_proto::write_secret_file(secret_key_file, sk) {
+                        error!("could not write the secret key to {secret_key_file:?}: {e}");
+                        return false;
+                    }
                 }
                 if !group_public_key_file.as_os_str().is_empty() {
-                    std::fs::write(group_public_key_file, gpk).unwrap();
+                    if let Err(e) = std::fs::write(group_public_key_file, gpk) {
+                        error!("could not write the group public key to {group_public_key_file:?}: {e}");
+                        return false;
+                    }
                 }
                 loaded = true;
             } else {
@@ -151,38 +152,42 @@ impl BrioletteRegistrar {
         network_group_public_key_file: &Path,
         transfer_secret_key_file: &Path,
         transfer_group_public_key_file: &Path,
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         let mut network_secret_key: Vec<u8> = vec![];
         let mut network_group_public_key: Vec<u8> = vec![];
         let mut transfer_secret_key: Vec<u8> = vec![];
         let mut transfer_group_public_key: Vec<u8> = vec![];
-        assert_eq!(
-            BrioletteRegistrar::read_or_generate_key(
-                generate,
-                &network_secret_key_file,
-                &network_group_public_key_file,
+        for (sk_file, gpk_file, sk, gpk) in [
+            (
+                network_secret_key_file,
+                network_group_public_key_file,
                 &mut network_secret_key,
-                &mut network_group_public_key
+                &mut network_group_public_key,
             ),
-            true
-        );
-        assert_eq!(
-            BrioletteRegistrar::read_or_generate_key(
-                generate,
-                &transfer_secret_key_file,
-                &transfer_group_public_key_file,
+            (
+                transfer_secret_key_file,
+                transfer_group_public_key_file,
                 &mut transfer_secret_key,
-                &mut transfer_group_public_key
+                &mut transfer_group_public_key,
             ),
-            true
-        );
-        Self {
+        ] {
+            if !BrioletteRegistrar::read_or_generate_key(generate, sk_file, gpk_file, sk, gpk) {
+                return Err(std::io::Error::other(format!(
+                    "could not load or generate the issuer keypair {sk_file:?}"
+                )));
+            }
+        }
+        Ok(Self {
             network_secret_key,
             network_group_public_key,
+            nac_issuers: vec![],
             transfer_secret_key,
             transfer_group_public_key,
-            ..Default::default()
-        }
+            attestation: Default::default(),
+            require_attestation: false,
+            store: Store::open(":memory:").map_err(std::io::Error::other)?,
+            epoch_public_key_path: None,
+        })
     }
 
     /// Create a registrar with NAC issuer keypairs per security level, each
@@ -195,30 +200,30 @@ impl BrioletteRegistrar {
         transfer_secret_key_file: &Path,
         transfer_group_public_key_file: &Path,
         nac_level_keys: &[(SecurityLevel, &Path, &Path)],
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         let mut registrar = Self::new(
             generate,
             default_network_secret_key_file,
             default_network_group_public_key_file,
             transfer_secret_key_file,
             transfer_group_public_key_file,
-        );
+        )?;
         registrar.nac_issuers = vec![IssuerKeys::default(); 3];
         for (level, sk_file, gpk_file) in nac_level_keys {
             let keys = &mut registrar.nac_issuers[*level as usize];
-            assert!(
-                BrioletteRegistrar::read_or_generate_key(
-                    generate,
-                    sk_file,
-                    gpk_file,
-                    &mut keys.secret_key,
-                    &mut keys.group_public_key,
-                ),
-                "failed to load NAC keypair for level {:?}",
-                level
-            );
+            if !BrioletteRegistrar::read_or_generate_key(
+                generate,
+                sk_file,
+                gpk_file,
+                &mut keys.secret_key,
+                &mut keys.group_public_key,
+            ) {
+                return Err(std::io::Error::other(format!(
+                    "could not load or generate the NAC keypair for level {level:?}"
+                )));
+            }
         }
-        registrar
+        Ok(registrar)
     }
 
     /// The configured NAC issuer keypair for a security level, or the
@@ -311,19 +316,16 @@ impl BrioletteRegistrar {
                 code: BrioletteErrorCode::InvalidVersion.into(),
             });
         }
-        if !request.hwid.is_some()
-            || !request.hwid_signature.is_some()
-            || !request.network_credential.is_some()
-            || !request.transfer_credential.is_some()
-        {
+        let (Some(hwid), Some(hwid_signature), Some(network_request), Some(transfer_request)) = (
+            request.hwid.clone(),
+            request.hwid_signature.clone(),
+            request.network_credential.clone(),
+            request.transfer_credential.clone(),
+        ) else {
             return Err(BrioletteError {
                 code: BrioletteErrorCode::InvalidMissingFields.into(),
             });
-        }
-        let hwid = request.hwid.clone().unwrap();
-        let hwid_signature = request.hwid_signature.clone().unwrap();
-        let network_request = request.network_credential.clone().unwrap();
-        let transfer_request = request.transfer_credential.clone().unwrap();
+        };
 
         let credential_public_keys: Vec<&[u8]> =
             vec![&network_request.public_key, &transfer_request.public_key];
@@ -633,6 +635,53 @@ mod tests {
             &mut keys.group_public_key
         ));
         keys
+    }
+
+    #[test]
+    fn missing_or_unwritable_keys_fail_setup() {
+        let dir = std::env::temp_dir().join(format!("briolette-registrar-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = |name: &str| dir.join(name);
+        // Without the key files, and not generating them.
+        let missing = BrioletteRegistrar::new(
+            false,
+            &file("nac.sk"),
+            &file("nac.gpk"),
+            &file("ttc.sk"),
+            &file("ttc.gpk"),
+        );
+        assert!(missing.is_err());
+        // Generating them into a directory that doesn't exist.
+        let unwritable = BrioletteRegistrar::new(
+            true,
+            &file("nac.sk"),
+            &file("nac.gpk"),
+            &file("ttc.sk"),
+            &file("ttc.gpk"),
+        );
+        assert!(unwritable.is_err());
+        // Generating them where they can be written.
+        std::fs::create_dir_all(&dir).unwrap();
+        let generated = BrioletteRegistrar::new(
+            true,
+            &file("nac.sk"),
+            &file("nac.gpk"),
+            &file("ttc.sk"),
+            &file("ttc.gpk"),
+        );
+        assert!(generated.is_ok());
+        let level = [(SecurityLevel::High, file("high.sk"), file("missing/high.gpk"))];
+        let levels: Vec<_> = level.iter().map(|(l, s, g)| (*l, s.as_path(), g.as_path())).collect();
+        let tiered = BrioletteRegistrar::new_tiered(
+            true,
+            &file("nac.sk"),
+            &file("nac.gpk"),
+            &file("ttc.sk"),
+            &file("ttc.gpk"),
+            &levels,
+        );
+        assert!(tiered.is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A registrar with a default NAC issuer, one per security level, and
