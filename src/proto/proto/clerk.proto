@@ -21,25 +21,11 @@ service Clerk {
     // TODO: allow non-ticket calls to get the current epoch and state updates.
     // TODO: Move Epoch to an epoch server.
     rpc GetEpoch (EpochRequest) returns (EpochReply);
-    // TODO: Add RefreshTicket(RefreshTicketRequest) returns (RefreshTicketReply);
-    // For a given ticket, request a fresh ticket over the same credential.  In general,
-    // credentials should be used for a single transaction.  However, in the case of delegation
-    // of payment to a webserver or point-of-sale unit, a stable credential is desirable. Additionally,
-    // for p2p it can be desirable to exchange a payment "address" once with a peer and not need to
-    // replace it after every transaction.  Refreshing a ticket enables this, but also allows any
-    // observers of the coins to discover if they have passed through a "public" credential, so there is
-    // a privacy tradeoff.  Some p2p wallet implementors may choose share unique tickets per peer which
-    // they only refresh if a payment is received (which means sending funds to expired tickets IS valid).
-    // For merchants, these tickets may have an additional Tag which includes their tax-id or other
-    // authenticity data.
-    // Note, this means that tickets are not completely encoded in the Coin provenance, but instead only
-    // the credential is.  The ticket must accompany the coin as necessary verifiable policy data, but
-    // its verification is simpler (ECDSA verify) and this enables refresh.  v1 and other schemes may
-    // simplify this process as well as enable signature aggregation or other efficiency schemes.
-    //
-    // This call issues a fresh ticket for the given expired tickets if their signing NAC is not revoked
-    // and the credentials have not been involved in any double spends.
-    // rpc RefreshTicket(RefreshTicketRequest) returns (RefreshTicketReply);
+    // Tickets aren't refreshed: a wallet that needs tickets asks GetTickets
+    // for new ones. A wallet that wants a stable credential (a point-of-sale
+    // unit, or a payment address shared once with a peer) asks for them over
+    // the same credential. Coins passing through it then show that they did,
+    // which is the privacy cost of a stable credential.
 
 
     // Returns time-bound tickets for receiving payments.
