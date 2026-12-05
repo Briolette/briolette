@@ -21,9 +21,9 @@ use briolette_proto::briolette::Version;
 use briolette_proto::briolette::{Error as BrioletteError, ErrorCode as BrioletteErrorCode};
 use briolette_proto::BrioletteClientHelper;
 
-use ecdsa::RecoveryId;
 use log::{error, trace, warn};
-use p256::ecdsa::{signature::RandomizedSigner, Signature, SigningKey, VerifyingKey};
+use p256::ecdsa::{signature::RandomizedSigner, Signature, SigningKey};
+use p256::pkcs8::EncodePublicKey;
 use p256::{PublicKey, SecretKey};
 use prost::Message;
 use rand_core::OsRng;
@@ -34,7 +34,8 @@ use tonic::transport::Uri;
 #[derive(Clone)]
 pub struct BrioletteMint {
     signing_key: SigningKey,
-    verifying_key: VerifyingKey,
+    // The ID of the mint key, which each base names (History.key_id).
+    key_id: Vec<u8>,
     // The clerk's epoch, whose trust bundle says which tickets the mint
     // takes.
     epoch: Arc<TrustedEpoch>,
@@ -52,20 +53,18 @@ impl BrioletteMint {
             return Err("the mint key must not be empty.".to_string());
         }
         // Instantiate useful objects.
-        let vk: VerifyingKey;
-        let sk: SigningKey;
-        if let Ok(maybe_sk) = SigningKey::from_bytes(mint_secret_key.as_slice()) {
-            sk = maybe_sk;
-            let secret_key: SecretKey = sk.clone().into();
-            let pk: PublicKey = secret_key.public_key();
-            vk = pk.into();
-        } else {
+        let Ok(sk) = SigningKey::from_bytes(mint_secret_key.as_slice()) else {
             return Err("failed to initialize keys".to_string());
-        }
+        };
+        let secret_key: SecretKey = sk.clone().into();
+        let public_key: PublicKey = secret_key.public_key();
+        let Ok(der) = public_key.to_public_key_der() else {
+            return Err("failed to encode the mint public key".to_string());
+        };
 
         Ok(Self {
             signing_key: sk,
-            verifying_key: vk,
+            key_id: token::key_id(der.as_bytes()),
             epoch: Arc::new(epoch),
             tokenmap_uri,
         })
@@ -135,25 +134,15 @@ impl BrioletteMint {
             // TODO: Move to proto as a trait
             // Sign the transfer
             let transfer_serialized = base.encode_to_vec();
+            // Randomized: identical bases minted together must still get
+            // distinct signatures, which are the tokens' IDs.
             let sig: Signature = self
                 .signing_key
                 .sign_with_rng(&mut OsRng, transfer_serialized.as_slice());
-            let mut signature = sig.to_vec();
-            if let Ok(rec_id) = RecoveryId::trial_recovery_from_msg(
-                &self.verifying_key,
-                transfer_serialized.as_slice(),
-                &sig,
-            ) {
-                signature.push(rec_id.to_byte());
-            } else {
-                trace!("Could not find recovery id");
-                return Err(BrioletteError {
-                    code: BrioletteErrorCode::FailedToSignTokenTransfer.into(),
-                });
-            }
             let history = token::History {
                 transfer: Some(base),
-                signature: signature.clone(),
+                signature: sig.to_vec(),
+                key_id: self.key_id.clone(),
             };
             let token = token::Token {
                 linked: vec![ticket.clone()],

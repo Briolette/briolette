@@ -15,8 +15,6 @@ bytes = { version = "1.4.0", features = ["std", "serde"] }
 serde_derive = "1.0.152"
 serde = { version = "1.0.152", features = ["serde_derive", "derive"] }
 log = { version = "0.4.17", features = ["max_level_trace", "release_max_level_info"]}
-# Must match p256 version since RecoveryId isn't properly accessible.
-ecdsa = { version = "0.15.1", features = [ "serde", "signing", "verifying", "der", "pem", "pkcs8" ] }
 p256 = { version = "0.12.0", features = ["serde", "ecdsa", "pem", "ecdsa-core"] }
 briolette-crypto = { path = "../crypto", version = "*" }
 chrono = { version = "0.4.23", features = ["serde"] }

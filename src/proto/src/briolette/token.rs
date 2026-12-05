@@ -14,13 +14,12 @@
 
 tonic::include_proto!("briolette.token");
 use chrono::Utc;
-use ecdsa::RecoveryId;
 //use ettecrypto::v0;
 use crate::briolette::ErrorCode as BrioletteErrorCode;
 use briolette_crypto::v0;
 use log::*;
 use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
-use p256::pkcs8::EncodePublicKey;
+use p256::pkcs8::{DecodePublicKey, EncodePublicKey};
 use prost::Message;
 use sha2::{Digest, Sha256};
 use std::ops::Add;
@@ -34,9 +33,27 @@ pub fn lifetime_seconds(lifetime: u32) -> u64 {
 }
 
 impl TrustedKey {
-    /// A key in use.
-    pub fn current(key: Vec<u8>) -> Self {
-        TrustedKey { key, until: 0 }
+    /// A mint key in use: ECDSA P-256, DER encoded.
+    pub fn ecdsa_p256(key: Vec<u8>) -> Self {
+        TrustedKey {
+            key,
+            until: 0,
+            scheme: KeyScheme::EcdsaP256.into(),
+        }
+    }
+
+    /// A group public key in use: ECDAA over BN254.
+    pub fn ecdaa_bn254(group_public_key: Vec<u8>) -> Self {
+        TrustedKey {
+            key: group_public_key,
+            until: 0,
+            scheme: KeyScheme::EcdaaBn254.into(),
+        }
+    }
+
+    /// Whether the key is of `scheme`.
+    pub fn is(&self, scheme: KeyScheme) -> bool {
+        self.scheme == scheme as i32
     }
 
     /// Whether the key is trusted for a token dated `date`: it is in use, or
@@ -240,7 +257,13 @@ impl History {
             .clone()
             .ok_or(BrioletteErrorCode::InvalidMissingFields)?;
         base.previous_signature = Sha256::digest(descriptor.encode_to_vec()).to_vec();
-        verify_recoverable(&base.encode_to_vec(), &self.signature, allowed_mint_keys, date)
+        verify_base(
+            &base.encode_to_vec(),
+            &self.signature,
+            &self.key_id,
+            allowed_mint_keys,
+            date,
+        )
     }
 }
 
@@ -303,6 +326,7 @@ impl TokenTransfer for Token {
         self.history.push(History {
             transfer: Some(transfer),
             signature,
+            key_id: vec![],
         });
         self.link(destination);
         return Ok(true);
@@ -414,52 +438,55 @@ impl Token {
     }
 }
 
-/// Checks a recoverable ECDSA signature, with its recovery byte appended,
-/// over `message` by one of `allowed_keys` (DER public keys).
-/// Checks a recoverable ECDSA signature over `message` by one of
-/// `allowed_keys` that is trusted on `date`.
-fn verify_recoverable(
+/// The ID of a mint key, as a base names the key that signed it: a hash of
+/// the key's encoding.
+pub fn key_id(key: &[u8]) -> Vec<u8> {
+    Sha256::new()
+        .chain_update(b"briolette.token.key_id\0")
+        .chain_update(key)
+        .finalize()
+        .to_vec()
+}
+
+/// Checks an ECDSA P-256 signature over `message` by the key of
+/// `allowed_keys` with ID `signer`, which must be trusted on `date`.
+fn verify_base(
     message: &[u8],
     signature: &[u8],
+    signer: &[u8],
     allowed_keys: &[TrustedKey],
     date: u64,
 ) -> Result<(), BrioletteErrorCode> {
-    let (recovery, signature) = signature
-        .split_last()
-        .ok_or(BrioletteErrorCode::InvalidMissingFields)?;
-    let id = RecoveryId::try_from(*recovery)
-        .map_err(|_| BrioletteErrorCode::UnrecoverablePublicKey)?;
-    let signature = Signature::try_from(signature)
-        .map_err(|_| BrioletteErrorCode::UnparseableBaseSignature)?;
-    let key = VerifyingKey::recover_from_msg(message, &signature, id)
-        .map_err(|_| BrioletteErrorCode::UnrecoverablePublicKey)?;
-    let der = key
-        .to_public_key_der()
-        .map_err(|_| BrioletteErrorCode::UnparseablePublicKey)?
-        .as_bytes()
-        .to_vec();
-    let mut listed = allowed_keys.iter().filter(|k| k.key == der).peekable();
+    let mut listed = allowed_keys
+        .iter()
+        .filter(|k| k.is(KeyScheme::EcdsaP256) && key_id(&k.key) == signer)
+        .peekable();
     if listed.peek().is_none() {
         return Err(BrioletteErrorCode::UnknownMintPublicKey);
     }
-    if !listed.any(|k| k.trusted_on(date)) {
+    let Some(trusted) = listed.find(|k| k.trusted_on(date)) else {
         trace!("mint key retired before {date}");
         return Err(BrioletteErrorCode::RetiredMintKey);
-    }
+    };
+    let key = VerifyingKey::from_public_key_der(&trusted.key)
+        .map_err(|_| BrioletteErrorCode::UnparseablePublicKey)?;
+    let signature = Signature::try_from(signature)
+        .map_err(|_| BrioletteErrorCode::UnparseableBaseSignature)?;
     key.verify(message, &signature)
         .map_err(|_| BrioletteErrorCode::InvalidBaseSignature)
 }
 
-/// A recoverable ECDSA signature over `message`, with its recovery byte
-/// appended, as token bases and tickets are signed.
-pub fn sign_recoverable(key: &p256::ecdsa::SigningKey, message: &[u8]) -> Vec<u8> {
+/// A base's signature over `message` by a mint key, as token bases and
+/// tickets are signed, and the key's ID for the base's key_id.
+pub fn sign_base(key: &p256::ecdsa::SigningKey, message: &[u8]) -> (Vec<u8>, Vec<u8>) {
     use p256::ecdsa::signature::Signer;
     let signature: Signature = key.sign(message);
-    let id = RecoveryId::trial_recovery_from_msg(key.verifying_key(), message, &signature)
-        .expect("a signature just made recovers its key");
-    let mut bytes = signature.to_vec();
-    bytes.push(id.to_byte());
-    bytes
+    let der = key
+        .verifying_key()
+        .to_public_key_der()
+        .map(|d| d.as_bytes().to_vec())
+        .unwrap_or_default();
+    (signature.to_vec(), key_id(&der))
 }
 
 /// The nonce of the `serial`-th ticket a mint key mints for `ticket`'s
@@ -505,7 +532,7 @@ impl Token {
         let descriptor = Descriptor::for_ticket(&ticket);
         let mut transfer = Transfer::to_credential(treasury_credential.to_vec(), vec![]);
         transfer.previous_signature = Sha256::digest(descriptor.encode_to_vec()).to_vec();
-        let signature = sign_recoverable(mint_key, &transfer.encode_to_vec());
+        let (signature, key_id) = sign_base(mint_key, &transfer.encode_to_vec());
         transfer.previous_signature.clear();
         Token {
             linked: vec![],
@@ -513,6 +540,7 @@ impl Token {
             base: Some(History {
                 transfer: Some(transfer),
                 signature,
+                key_id,
             }),
             history: vec![],
         }
@@ -585,6 +613,7 @@ impl Token {
         self.history.push(History {
             transfer: Some(transfer),
             signature,
+            key_id: vec![],
         });
         Ok(())
     }
@@ -630,9 +659,10 @@ impl Token {
             .collect();
         let mut signed = minted.clone();
         signed.previous_signature = Sha256::digest(descriptor.encode_to_vec()).to_vec();
-        verify_recoverable(
+        verify_base(
             &signed.encode_to_vec(),
             &base.signature,
+            &base.key_id,
             &mint_keys,
             ticket.created_on,
         )?;
@@ -689,7 +719,11 @@ fn trusted_group<'a>(
     holds: impl Fn(&Vec<u8>) -> bool,
 ) -> Result<Option<&'a Vec<u8>>, BrioletteErrorCode> {
     let mut retired = false;
-    for group in groups.iter().filter(|g| holds(&g.key)) {
+    // Transfers are ECDAA v0 signatures; groups of other schemes don't hold.
+    for group in groups
+        .iter()
+        .filter(|g| g.is(KeyScheme::EcdaaBn254) && holds(&g.key))
+    {
         if group.trusted_on(date) {
             return Ok(Some(&group.key));
         }
@@ -1193,6 +1227,7 @@ mod tests {
                         previous_signature: vec![],
                     }),
                     signature: vec![],
+                    key_id: vec![],
                 })
                 .collect(),
         }
@@ -1264,10 +1299,12 @@ mod tests {
             base: Some(History {
                 transfer: Some(Transfer::to_credential(b"treasury".to_vec(), vec![])),
                 signature: [b"minted for ".as_slice(), credential].concat(),
+                key_id: vec![],
             }),
             history: vec![History {
                 transfer: Some(Transfer::to_credential(credential.to_vec(), vec![])),
                 signature: vec![],
+                key_id: vec![],
             }],
             ..Default::default()
         }
@@ -1281,6 +1318,7 @@ mod tests {
         History {
             transfer: Some(Transfer::to_ticket(ticket.id().unwrap(), vec![])),
             signature: vec![],
+            key_id: vec![],
         }
     }
 
@@ -1346,7 +1384,7 @@ pub mod test_support {
         }
 
         pub fn mint_keys(&self) -> Vec<TrustedKey> {
-            vec![TrustedKey::current(der(&self.mint))]
+            vec![TrustedKey::ecdsa_p256(der(&self.mint))]
         }
 
         /// The ticket class and treasury group these authorities use, for
@@ -1355,12 +1393,12 @@ pub mod test_support {
             TicketTrust {
                 classes: vec![TicketClass {
                     lifetime: TICKET_LIFETIME,
-                    mint_keys: vec![TrustedKey::current(der(&self.ticket_mint))],
+                    mint_keys: vec![TrustedKey::ecdsa_p256(der(&self.ticket_mint))],
                 }],
-                treasury_group_public_keys: vec![TrustedKey::current(
+                treasury_group_public_keys: vec![TrustedKey::ecdaa_bn254(
                     self.treasury_group_public_key.clone(),
                 )],
-                ttc_group_public_keys: vec![TrustedKey::current(ttc_group_public_key.to_vec())],
+                ttc_group_public_keys: vec![TrustedKey::ecdaa_bn254(ttc_group_public_key.to_vec())],
             }
         }
 
@@ -1398,7 +1436,7 @@ pub mod test_support {
             });
             let mut transfer = Transfer::to_ticket(to.id().unwrap(), vec![]);
             transfer.previous_signature = Sha256::digest(descriptor.encode_to_vec()).to_vec();
-            let signature = ecdsa_sign(&self.mint, &transfer.encode_to_vec());
+            let (signature, key_id) = ecdsa_sign(&self.mint, &transfer.encode_to_vec());
             transfer.previous_signature.clear();
             Token {
                 linked: vec![to.clone()],
@@ -1406,6 +1444,7 @@ pub mod test_support {
                 base: Some(History {
                     transfer: Some(transfer),
                     signature,
+                    key_id,
                 }),
                 history: vec![],
             }
@@ -1451,8 +1490,9 @@ pub mod test_support {
             .to_vec()
     }
 
-    pub fn ecdsa_sign(key: &SigningKey, message: &[u8]) -> Vec<u8> {
-        sign_recoverable(key, message)
+    /// A base signature by `key` and the key's ID.
+    pub fn ecdsa_sign(key: &SigningKey, message: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        sign_base(key, message)
     }
 
     /// The next transfer of `token` to the holder of `to`, signed by `sk`,
@@ -1488,6 +1528,7 @@ pub mod test_support {
         History {
             transfer: Some(transfer),
             signature,
+            key_id: vec![],
         }
     }
 }
@@ -1524,7 +1565,7 @@ mod evidence_tests {
         fn ticket_trust(&self) -> TicketTrust {
             let mut trust = self.authorities.ticket_trust(&self.gpk);
             let other = self.authorities.treasury_group_public_key.clone();
-            trust.ttc_group_public_keys.insert(0, TrustedKey::current(other));
+            trust.ttc_group_public_keys.insert(0, TrustedKey::ecdaa_bn254(other));
             trust
         }
 
@@ -1763,7 +1804,7 @@ mod ticket_tests {
         let mint = SigningKey::random(&mut OsRng);
         let classes = vec![TicketClass {
             lifetime: LIFETIME,
-            mint_keys: vec![TrustedKey::current(der(&mint))],
+            mint_keys: vec![TrustedKey::ecdsa_p256(der(&mint))],
         }];
         let treasuries = Group::new();
         let treasury = treasuries.member(b"treasury");
@@ -1816,10 +1857,10 @@ mod ticket_tests {
         fn trust(&self) -> TicketTrust {
             TicketTrust {
                 classes: self.classes.clone(),
-                treasury_group_public_keys: vec![TrustedKey::current(self.treasuries.gpk.clone())],
+                treasury_group_public_keys: vec![TrustedKey::ecdaa_bn254(self.treasuries.gpk.clone())],
                 ttc_group_public_keys: vec![
-                    TrustedKey::current(self.treasuries.gpk.clone()),
-                    TrustedKey::current(self.ttc.gpk.clone()),
+                    TrustedKey::ecdaa_bn254(self.treasuries.gpk.clone()),
+                    TrustedKey::ecdaa_bn254(self.ttc.gpk.clone()),
                 ],
             }
         }
@@ -1884,6 +1925,54 @@ mod ticket_tests {
     }
 
     #[test]
+    fn a_base_names_the_key_that_signed_it() {
+        let s = setup();
+        let ticket = s.issued();
+        // The named key, listed under another scheme, isn't a mint key.
+        let mut trust = s.trust();
+        trust.classes[0].mint_keys[0].scheme = KeyScheme::EcdaaBn254.into();
+        assert_eq!(
+            ticket.verify_ticket(&trust).map(|h| h.credential),
+            Err(BrioletteErrorCode::UnknownMintPublicKey)
+        );
+        // A base naming a key that isn't listed.
+        let mut renamed = ticket.clone();
+        renamed.base.as_mut().unwrap().key_id = key_id(b"another key");
+        assert_eq!(s.verify(&renamed), Err(BrioletteErrorCode::UnknownMintPublicKey));
+        // A signature by another key, under the listed key's ID.
+        let other = SigningKey::random(&mut OsRng);
+        let mut forged = ticket.clone();
+        let base = forged.base.as_mut().unwrap();
+        let mut signed = base.transfer.clone().unwrap();
+        signed.previous_signature = Sha256::digest(forged.descriptor.as_ref().unwrap().encode_to_vec()).to_vec();
+        base.signature = sign_base(&other, &signed.encode_to_vec()).0;
+        assert_eq!(s.verify(&forged), Err(BrioletteErrorCode::InvalidBaseSignature));
+    }
+
+    #[test]
+    fn groups_of_other_schemes_hold_no_credentials() {
+        let s = setup();
+        let ticket = s.issued();
+        let other_scheme = |keys: &mut Vec<TrustedKey>| {
+            for key in keys {
+                key.scheme = KeyScheme::EcdsaP256.into();
+            }
+        };
+        let mut trust = s.trust();
+        other_scheme(&mut trust.treasury_group_public_keys);
+        assert_eq!(
+            ticket.verify_ticket(&trust).map(|h| h.credential),
+            Err(BrioletteErrorCode::InvalidHistorySignature)
+        );
+        let mut trust = s.trust();
+        other_scheme(&mut trust.ttc_group_public_keys);
+        assert_eq!(
+            ticket.verify_ticket(&trust).map(|h| h.credential),
+            Err(BrioletteErrorCode::CredentialInvalidForGroup)
+        );
+    }
+
+    #[test]
     fn a_retired_mint_key_trusts_only_tickets_created_before_it_retired() {
         let mut s = setup();
         // Created on 1_000.
@@ -1894,7 +1983,7 @@ mod ticket_tests {
         assert_eq!(s.verify(&ticket), Err(BrioletteErrorCode::RetiredMintKey));
         // Its replacement, listed beside it, didn't mint the ticket.
         let replacement = SigningKey::random(&mut OsRng);
-        s.classes[0].mint_keys.push(TrustedKey::current(der(&replacement)));
+        s.classes[0].mint_keys.push(TrustedKey::ecdsa_p256(der(&replacement)));
         assert_eq!(s.verify(&ticket), Err(BrioletteErrorCode::RetiredMintKey));
     }
 
@@ -1939,7 +2028,7 @@ mod ticket_tests {
         // The treasury must be in a treasury group.
         let ticket = s.issued();
         let mut trust = s.trust();
-        trust.treasury_group_public_keys = vec![TrustedKey::current(s.ttc.gpk.clone())];
+        trust.treasury_group_public_keys = vec![TrustedKey::ecdaa_bn254(s.ttc.gpk.clone())];
         let wrong_group = ticket.verify_ticket(&trust);
         assert_eq!(wrong_group, Err(BrioletteErrorCode::InvalidHistorySignature));
         // The holder's credential must be in the TTC group.
@@ -1991,6 +2080,7 @@ mod ticket_tests {
         ticket.history.push(History {
             transfer: Some(transfer),
             signature,
+            key_id: vec![],
         });
     }
 
@@ -2001,7 +2091,7 @@ mod ticket_tests {
         let descriptor = Descriptor::for_ticket(&ticket_data(LIFETIME));
         let mut base = Transfer::to_ticket(b"a ticket id".to_vec(), vec![]);
         base.previous_signature = Sha256::digest(descriptor.encode_to_vec()).to_vec();
-        let signature = sign_recoverable(&s.mint, &base.encode_to_vec());
+        let (signature, key_id) = sign_base(&s.mint, &base.encode_to_vec());
         base.previous_signature.clear();
         let mut ticket = Token {
             linked: vec![],
@@ -2009,6 +2099,7 @@ mod ticket_tests {
             base: Some(History {
                 transfer: Some(base),
                 signature,
+                key_id,
             }),
             history: vec![],
         };
@@ -2252,7 +2343,7 @@ mod coin_tests {
         let minted_on = Setup::now() - 100;
         let mut trust = s.trust();
         trust.ttc_group_public_keys[0].until = minted_on + 1;
-        trust.ttc_group_public_keys.push(TrustedKey::current(carol.gpk.clone()));
+        trust.ttc_group_public_keys.push(TrustedKey::ecdaa_bn254(carol.gpk.clone()));
         let alice = s.authorities.ticket_at(&s.alice.credential, minted_on);
         let carols = s.authorities.ticket_at(&carol.credential, Setup::now());
         let mut coin = s.authorities.mint(3, &alice);

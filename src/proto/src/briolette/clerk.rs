@@ -128,8 +128,8 @@ impl ExtendedEpochData {
                 let until = if key.until == 0 { retire_on } else { key.until };
                 if until > kept_after {
                     next.push(TrustedKey {
-                        key: key.key.clone(),
                         until,
+                        ..key.clone()
                     });
                 }
             }
@@ -356,7 +356,7 @@ mod extended_data_tests {
 
     fn bundle() -> ExtendedEpochData {
         ExtendedEpochData {
-            mint_signing_keys: vec![TrustedKey::current(b"mint".to_vec())],
+            mint_signing_keys: vec![TrustedKey::ecdsa_p256(b"mint".to_vec())],
             ..Default::default()
         }
     }
@@ -372,7 +372,7 @@ mod extended_data_tests {
         assert_eq!(without.verify(&der(&key)), Ok(true));
         // Other extended data doesn't.
         let mut swapped = update.clone();
-        swapped.extended_data.as_mut().unwrap().mint_signing_keys.push(TrustedKey::current(b"another".to_vec()));
+        swapped.extended_data.as_mut().unwrap().mint_signing_keys.push(TrustedKey::ecdsa_p256(b"another".to_vec()));
         assert_eq!(swapped.verify(&der(&key)), Err(BrioletteErrorCode::InvalidEpochSignature));
         // Nor does a missing part.
         let mut no_data = update.clone();
@@ -398,7 +398,7 @@ mod ticket_class_tests {
     fn class(lifetime: u32) -> TicketClass {
         TicketClass {
             lifetime,
-            mint_keys: vec![TrustedKey::current(vec![lifetime as u8])],
+            mint_keys: vec![TrustedKey::ecdsa_p256(vec![lifetime as u8])],
         }
     }
 
@@ -442,29 +442,32 @@ mod rotation_tests {
     use super::*;
     use crate::briolette::token::{lifetime_seconds, TicketClass};
 
-    fn current(key: &[u8]) -> TrustedKey {
-        TrustedKey::current(key.to_vec())
+    /// A mint key in use.
+    fn mint(key: &[u8]) -> TrustedKey {
+        TrustedKey::ecdsa_p256(key.to_vec())
     }
 
-    fn retired(key: &[u8], until: u64) -> TrustedKey {
-        TrustedKey {
-            key: key.to_vec(),
-            until,
-        }
+    /// A group key in use.
+    fn group(key: &[u8]) -> TrustedKey {
+        TrustedKey::ecdaa_bn254(key.to_vec())
+    }
+
+    fn retired(key: TrustedKey, until: u64) -> TrustedKey {
+        TrustedKey { until, ..key }
     }
 
     /// A bundle whose keys are all in use, with one ticket class per
     /// (lifetime, mint key).
-    fn bundle(mint: &[u8], ttc: &[u8], treasury: &[u8], classes: &[(u32, &[u8])]) -> ExtendedEpochData {
+    fn bundle(mint_key: &[u8], ttc: &[u8], treasury: &[u8], classes: &[(u32, &[u8])]) -> ExtendedEpochData {
         ExtendedEpochData {
-            mint_signing_keys: vec![current(mint)],
-            ttc_group_public_keys: vec![current(ttc)],
-            treasury_group_public_keys: vec![current(treasury)],
+            mint_signing_keys: vec![mint(mint_key)],
+            ttc_group_public_keys: vec![group(ttc)],
+            treasury_group_public_keys: vec![group(treasury)],
             ticket_classes: classes
                 .iter()
                 .map(|(lifetime, key)| TicketClass {
                     lifetime: *lifetime,
-                    mint_keys: vec![current(key)],
+                    mint_keys: vec![mint(key)],
                 })
                 .collect(),
             ..Default::default()
@@ -480,15 +483,15 @@ mod rotation_tests {
         let fresh = || bundle(b"mint2", b"ttc2", b"treasury2", &[(7, b"tickets2")]);
         let mut after = fresh();
         after.carry_retired_keys(&before, ROTATED_ON);
-        assert_eq!(after.mint_signing_keys, vec![current(b"mint2"), retired(b"mint", ROTATED_ON)]);
-        assert_eq!(after.ttc_group_public_keys, vec![current(b"ttc2"), retired(b"ttc", ROTATED_ON)]);
+        assert_eq!(after.mint_signing_keys, vec![mint(b"mint2"), retired(mint(b"mint"), ROTATED_ON)]);
+        assert_eq!(after.ttc_group_public_keys, vec![group(b"ttc2"), retired(group(b"ttc"), ROTATED_ON)]);
         assert_eq!(
             after.treasury_group_public_keys,
-            vec![current(b"treasury2"), retired(b"treasury", ROTATED_ON)]
+            vec![group(b"treasury2"), retired(group(b"treasury"), ROTATED_ON)]
         );
         assert_eq!(
             after.ticket_classes[0].mint_keys,
-            vec![current(b"tickets2"), retired(b"tickets", ROTATED_ON)]
+            vec![mint(b"tickets2"), retired(mint(b"tickets"), ROTATED_ON)]
         );
 
         // Later epochs keep the retirement time, until two of the longest
@@ -510,7 +513,7 @@ mod rotation_tests {
         after.carry_retired_keys(&before, ROTATED_ON);
         assert_eq!(after.ticket_classes.len(), 2);
         assert_eq!(after.ticket_classes[1].lifetime, 30);
-        assert_eq!(after.ticket_classes[1].mint_keys, vec![retired(b"month", ROTATED_ON)]);
+        assert_eq!(after.ticket_classes[1].mint_keys, vec![retired(mint(b"month"), ROTATED_ON)]);
         // The retired class's lifetime still counts as the longest.
         let mut kept = fresh();
         kept.carry_retired_keys(&after, ROTATED_ON + 2 * lifetime_seconds(30) - 1);
@@ -523,10 +526,10 @@ mod rotation_tests {
     #[test]
     fn a_retired_key_listed_again_is_back_in_use() {
         let mut before = bundle(b"mint2", b"ttc", b"treasury", &[(7, b"tickets")]);
-        before.mint_signing_keys.push(retired(b"mint", ROTATED_ON));
+        before.mint_signing_keys.push(retired(mint(b"mint"), ROTATED_ON));
         let mut after = bundle(b"mint", b"ttc", b"treasury", &[(7, b"tickets")]);
         after.carry_retired_keys(&before, ROTATED_ON + 1);
-        assert_eq!(after.mint_signing_keys, vec![current(b"mint"), retired(b"mint2", ROTATED_ON + 1)]);
+        assert_eq!(after.mint_signing_keys, vec![mint(b"mint"), retired(mint(b"mint2"), ROTATED_ON + 1)]);
     }
 }
 
@@ -558,7 +561,7 @@ mod trusted_epoch_tests {
     /// Extended data for hour-long epochs.
     fn bundle(n: u8) -> ExtendedEpochData {
         ExtendedEpochData {
-            mint_signing_keys: vec![TrustedKey::current(vec![n])],
+            mint_signing_keys: vec![TrustedKey::ecdsa_p256(vec![n])],
             epoch_seconds: 3600,
             ..Default::default()
         }

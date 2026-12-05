@@ -166,7 +166,7 @@ message EpochUpdate {
   ExtendedEpochData extended_data = 3;
   // Signature over EpochData
   bytes epoch_signature = 4;
-  // TODO: Factor out and use ECDSA recovery.
+  // TODO: Name the key by its ID (token::key_id) instead of carrying it.
   bytes signing_key = 5;
 }
 

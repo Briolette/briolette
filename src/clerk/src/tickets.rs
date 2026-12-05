@@ -127,12 +127,12 @@ pub fn ticket_trust(dir: &Path) -> io::Result<TicketTrust> {
         };
         trust.classes.push(TicketClass {
             lifetime,
-            mint_keys: vec![TrustedKey::current(std::fs::read(dir.join(&name))?)],
+            mint_keys: vec![TrustedKey::ecdsa_p256(std::fs::read(dir.join(&name))?)],
         });
     }
     trust.classes.sort_by_key(|c| c.lifetime);
     if let Ok(gpk) = std::fs::read(dir.join("treasury_issuer.gpk")) {
-        trust.treasury_group_public_keys.push(TrustedKey::current(gpk));
+        trust.treasury_group_public_keys.push(TrustedKey::ecdaa_bn254(gpk));
     }
     Ok(trust)
 }
@@ -248,7 +248,7 @@ mod tests {
         let (mut sk, mut pk, mut credential, mut signature) = (vec![], vec![], vec![], vec![]);
         assert!(v0::generate_wallet_keypair(&nonce, &mut sk, &mut pk));
         assert!(v0::issue_credential(&pk, &isk, &nonce, &mut credential, &mut signature));
-        trust.ttc_group_public_keys.push(TrustedKey::current(gpk));
+        trust.ttc_group_public_keys.push(TrustedKey::ecdaa_bn254(gpk));
 
         let (_, treasury_sk) = treasury(&dir, 7).unwrap();
         let mut ids = vec![];

@@ -111,21 +111,21 @@ async fn make_epoch_update(
         let mint_der = mint_key.verifying_key().to_public_key_der().map_err(|e| e.to_string())?;
         eed.ticket_classes.push(TicketClass {
             lifetime,
-            mint_keys: vec![TrustedKey::current(mint_der.as_bytes().to_vec())],
+            mint_keys: vec![TrustedKey::ecdsa_p256(mint_der.as_bytes().to_vec())],
         });
     }
     let (_, treasury_gpk) = tickets::treasury_issuer(&args.ticket_dir)
         .map_err(|e| format!("could not read the treasury issuer: {e}"))?;
-    eed.treasury_group_public_keys.push(TrustedKey::current(treasury_gpk));
+    eed.treasury_group_public_keys.push(TrustedKey::ecdaa_bn254(treasury_gpk));
     // We need to establish trust
     let mint_pk_in = std::fs::read(&args.mint_public_key)
         .map_err(|e| format!("Please generate Mint keys before running! ({e})"))?;
-    eed.mint_signing_keys.push(TrustedKey::current(mint_pk_in));
+    eed.mint_signing_keys.push(TrustedKey::ecdsa_p256(mint_pk_in));
 
     // Now load in a TTC gpk
     let ttc_gpk = std::fs::read(&args.ttc_group_public_key)
         .map_err(|e| format!("Please generate wallet group keys before running! ({e})"))?;
-    eed.ttc_group_public_keys.push(TrustedKey::current(ttc_gpk));
+    eed.ttc_group_public_keys.push(TrustedKey::ecdaa_bn254(ttc_gpk));
 
     // A key is rotated by replacing its file. The keys the previous epoch
     // trusted that this one doesn't list stay listed, retired as of this

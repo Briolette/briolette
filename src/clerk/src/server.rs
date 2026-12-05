@@ -16,7 +16,7 @@ use briolette_proto::briolette::clerk::{
     AddEpochReply, DoubleSpendChallenge, EpochReply, EpochRequest, EpochUpdate, EpochVerify,
     GetTicketsReply, GetTicketsRequest, GroupPolicy,
 };
-use briolette_proto::briolette::token::Token;
+use briolette_proto::briolette::token::{KeyScheme, Token};
 use briolette_proto::briolette::tokenmap::token_map_client::TokenMapClient;
 use briolette_proto::briolette::tokenmap::{
     LinkableSignature, RevocationDataEntry, StoreTicketsRequest,
@@ -186,7 +186,7 @@ impl BrioletteClerk {
         let ttc_groups: Vec<_> = eed
             .ttc_group_public_keys
             .iter()
-            .filter(|k| k.key == request.ttc_public_key)
+            .filter(|k| k.is(KeyScheme::EcdaaBn254) && k.key == request.ttc_public_key)
             .collect();
         if ttc_groups.is_empty() {
             return Err(BrioletteError {
@@ -462,7 +462,7 @@ mod tests {
     fn clerk_with(policies: Vec<GroupPolicy>, ttc_gpk: &[u8]) -> BrioletteClerk {
         let epoch_key = SecretKey::random(&mut OsRng);
         let extended_data = ExtendedEpochData {
-            ttc_group_public_keys: vec![TrustedKey::current(ttc_gpk.to_vec())],
+            ttc_group_public_keys: vec![TrustedKey::ecdaa_bn254(ttc_gpk.to_vec())],
             group_policies: policies,
             ..Default::default()
         };
@@ -722,6 +722,16 @@ mod tests {
         unknown.ttc_public_key = b"another group".to_vec();
         assert_eq!(
             code(unknown).await,
+            BrioletteErrorCode::UnknownTokenTransferGroupPublicKey
+        );
+        // A key listed under another scheme isn't a TTC group.
+        {
+            let mut eu = clerk.epoch_update.write().unwrap();
+            let bundle = eu.as_mut().unwrap().extended_data.as_mut().unwrap();
+            bundle.ttc_group_public_keys[0] = TrustedKey::ecdsa_p256(ttc_gpk.clone());
+        }
+        assert_eq!(
+            code(request.clone()).await,
             BrioletteErrorCode::UnknownTokenTransferGroupPublicKey
         );
     }

@@ -20,8 +20,6 @@ briolette-crypto = { path = "../crypto", version = "*" }
 briolette-proto = { path = "../proto", version = "*" }
 bytes = { version = "1.4.0", features = ["std"] }
 log = { version = "0.4.17", features = ["max_level_trace", "release_max_level_info"]}
-# Must match p256 version since RecoveryId isn't properly accessible.
-ecdsa = { version = "0.15.1", features = [ "signing", "verifying", "der", "pem", "pkcs8" ] }
 p256 = { version = "0.12.0", features = ["ecdsa", "pem", "ecdsa-core"] }
 rand_core = { version = "0.6.4", features = [ "getrandom"] }
 chrono = { version = "0.4.23", features = [] }

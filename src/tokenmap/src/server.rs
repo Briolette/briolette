@@ -844,6 +844,7 @@ mod tests {
                     previous_signature: vec![],
                 }),
                 signature: sig.to_vec(),
+                key_id: vec![],
             });
         }
         Token {
@@ -982,10 +983,12 @@ mod tests {
             base: Some(History {
                 transfer: Some(Transfer::to_credential(b"treasury".to_vec(), vec![])),
                 signature: [b"minted for ".as_slice(), credential].concat(),
+                key_id: vec![],
             }),
             history: vec![History {
                 transfer: Some(Transfer::to_credential(credential.to_vec(), vec![])),
                 signature: b"issued".to_vec(),
+                key_id: vec![],
             }],
             linked: vec![],
         }
@@ -995,6 +998,7 @@ mod tests {
         History {
             transfer: Some(Transfer::to_ticket(recipient.id().unwrap(), tags)),
             signature: signature.to_vec(),
+            key_id: vec![],
         }
     }
 

@@ -117,16 +117,16 @@ pub struct Epoch {
     eu_serialized: Vec<u8>,
     pub epoch: u64,
     group_bitfield: Vec<u8>,
-    // The TTC groups, kept as (key, until), as in token::TrustedKey.
-    ttc_group_public_keys: Vec<(Vec<u8>, u64)>,
+    // The TTC groups (see KeptKey).
+    ttc_group_public_keys: Vec<KeptKey>,
     epoch_signing_keys: Vec<Vec<u8>>,
     // The ticket classes (lifetime, mint keys) and the treasuries' groups.
-    // Keys are kept as (key, until), as in token::TrustedKey.
+    // Keys are kept as KeptKeys.
     #[serde(default)]
-    ticket_classes: Vec<(u32, Vec<(Vec<u8>, u64)>)>,
+    ticket_classes: Vec<(u32, Vec<KeptKey>)>,
     #[serde(default)]
-    treasury_group_public_keys: Vec<(Vec<u8>, u64)>,
-    mint_signing_keys: Vec<(Vec<u8>, u64)>,
+    treasury_group_public_keys: Vec<KeptKey>,
+    mint_signing_keys: Vec<KeptKey>,
     // The NAC groups whose members may request tickets, each with the
     // lifetime of its tickets. A wallet whose group isn't listed rejoins.
     #[serde(default)]
@@ -143,17 +143,22 @@ pub struct Epoch {
 /// How many trust bundles a wallet keeps.
 const MAX_BUNDLES: usize = 8;
 
-/// Keys as the wallet keeps them: (key, until).
-fn kept_keys(keys: &[token::TrustedKey]) -> Vec<(Vec<u8>, u64)> {
-    keys.iter().map(|k| (k.key.clone(), k.until)).collect()
+/// A key as the wallet keeps it: (key, until, scheme), as in
+/// token::TrustedKey.
+type KeptKey = (Vec<u8>, u64, i32);
+
+/// Keys as the wallet keeps them.
+fn kept_keys(keys: &[token::TrustedKey]) -> Vec<KeptKey> {
+    keys.iter().map(|k| (k.key.clone(), k.until, k.scheme)).collect()
 }
 
 /// Keys the wallet keeps, as token::TrustedKey.
-fn trusted_keys(keys: &[(Vec<u8>, u64)]) -> Vec<token::TrustedKey> {
+fn trusted_keys(keys: &[KeptKey]) -> Vec<token::TrustedKey> {
     keys.iter()
-        .map(|(key, until)| token::TrustedKey {
+        .map(|(key, until, scheme)| token::TrustedKey {
             key: key.clone(),
             until: *until,
+            scheme: *scheme,
         })
         .collect()
 }
@@ -1376,10 +1381,12 @@ mod tests {
             base: Some(token::History {
                 transfer: Some(token::Transfer::to_credential(b"treasury".to_vec(), vec![])),
                 signature: [b"minted for ".as_slice(), credential].concat(),
+                key_id: vec![],
             }),
             history: vec![token::History {
                 transfer: Some(token::Transfer::to_credential(credential.to_vec(), vec![])),
                 signature: vec![],
+                key_id: vec![],
             }],
             linked: vec![],
         }
@@ -1389,6 +1396,7 @@ mod tests {
         token::History {
             transfer: Some(token::Transfer::to_ticket(ticket.id().unwrap(), vec![])),
             signature: vec![],
+            key_id: vec![],
         }
     }
 
@@ -1480,8 +1488,8 @@ mod tests {
         let bundle = |n: u8| ExtendedEpochData {
             epoch_signing_keys: vec![key_der.clone()],
             mint_signing_keys: vec![token::TrustedKey {
-                key: vec![n],
                 until: n as u64,
+                ..token::TrustedKey::ecdsa_p256(vec![n])
             }],
             ..Default::default()
         };
@@ -1490,7 +1498,7 @@ mod tests {
         // A wallet without the bundle can't take the epoch alone.
         assert!(!wd.gossip_synchronize(&update(1, 0, false)));
         assert!(wd.gossip_synchronize(&update(1, 0, true)));
-        assert_eq!(wd.epoch.mint_signing_keys, vec![(vec![0], 0)]);
+        assert_eq!(wd.epoch.mint_signing_keys, vec![(vec![0], 0, token::KeyScheme::EcdsaP256 as i32)]);
         assert_eq!(wd.epoch.bundle_hash, bundle(0).hash());
         // Later epochs may leave out the bundle it holds; it keeps the whole
         // update to pass on.
@@ -1503,7 +1511,7 @@ mod tests {
         // A new bundle comes with its epoch.
         assert!(!wd.gossip_synchronize(&update(3, 1, false)));
         assert!(wd.gossip_synchronize(&update(3, 1, true)));
-        assert_eq!(wd.epoch.mint_signing_keys, vec![(vec![1], 1)]);
+        assert_eq!(wd.epoch.mint_signing_keys, vec![(vec![1], 1, token::KeyScheme::EcdsaP256 as i32)]);
         assert_eq!(wd.epoch.mint_keys(), bundle(1).mint_signing_keys);
         // The wallet keeps the last MAX_BUNDLES bundles.
         for n in 2..=MAX_BUNDLES as u8 {
@@ -1630,7 +1638,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn withdraw_tickets_norecovery() {
+    async fn withdraw_tickets_truncated_signature() {
         let tmp = TempDir::new("briolette-svc").expect("create new TempDir");
         let tokenmap_uri = setup_tokenmap(&tmp).await.unwrap();
         let registrar_uri = setup_registrar(&tmp).await.unwrap();
@@ -1647,7 +1655,7 @@ mod tests {
         assert_eq!(wd.synchronize().await, true);
         assert_eq!(wd.get_tickets(5).await, true);
         assert_eq!(wd.tickets.len(), 5);
-        // Drop the recovery byte from the ticket's mint signature.
+        // Cut the last byte off the ticket's mint signature.
         corrupt_ticket(&mut wd.tickets[4], |t| {
             t.base.as_mut().unwrap().signature.pop();
         });
@@ -1742,13 +1750,14 @@ mod tests {
         assert_eq!(wd.transfer(2, destination_addr), true);
         assert_eq!(wd.pending_tokens.len(), 2);
         let t = token::Token::decode(wd.pending_tokens[0].as_slice()).unwrap();
-        // A coin with its base and one transfer is about 2099 bytes: it
+        // A coin with its base and one transfer is about 2198 bytes: it
         // carries its two ticket tokens, each with its treasury's credential
-        // and issue signature, and each descriptor has a 36-byte schema ID.
+        // and issue signature, each descriptor has a 36-byte schema ID, and
+        // each of the three bases names its mint key by a 32-byte ID.
         // A ticket's group number is a varint, so the size varies a little.
         info!("token len: {}", wd.pending_tokens[0].len());
-        assert!(wd.pending_tokens[0].len() >= 2090);
-        assert!(wd.pending_tokens[0].len() <= 2105);
+        assert!(wd.pending_tokens[0].len() >= 2190);
+        assert!(wd.pending_tokens[0].len() <= 2205);
         assert_eq!(
             Ok(true),
             t.verify(
@@ -1793,7 +1802,7 @@ mod tests {
         assert_eq!(wd.transfer(1, next_dest.encode_to_vec()), true);
         // The second transfer makes the coin longer than one with a single
         // transfer.
-        assert!(wd.pending_tokens.last().unwrap().len() > 2105);
+        assert!(wd.pending_tokens.last().unwrap().len() > 2205);
         let mut t2 = token::Token::decode(wd.pending_tokens.last().unwrap().as_slice()).unwrap();
         assert_eq!(
             Ok(true),
@@ -2102,6 +2111,7 @@ mod tests {
         tok.history.push(token::History {
             transfer: Some(transfer),
             signature,
+            key_id: vec![],
         });
         tok.link(recipient);
         tok

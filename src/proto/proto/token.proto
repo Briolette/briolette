@@ -112,6 +112,21 @@ message TrustedKey {
   bytes key = 1;
   // When the key was retired (seconds since 1970); 0 while it is in use.
   uint64 until = 2;
+  // The key's scheme. A verifier uses only keys of the schemes it verifies
+  // in a role, so keys of an old and a new scheme can be listed side by side
+  // while one replaces the other.
+  KeyScheme scheme = 3;
+}
+
+// The signature or group signature scheme of a trusted key.
+enum KeyScheme {
+  KEY_SCHEME_UNSPECIFIED = 0;
+  // ECDSA over P-256, as mint keys sign token and ticket bases.
+  ECDSA_P256 = 1;
+  // ECDAA over BN254 (v0), as TTC and treasury groups sign transfers.
+  ECDAA_BN254 = 2;
+  // ECDAA over BLS12-381 (v1).
+  ECDAA_BLS12_381 = 3;
 }
 
 // The ticket mint keys for one ticket lifetime. A ticket token minted by one
@@ -150,7 +165,7 @@ message Transfer {
 
 message History {
   Transfer transfer = 1;
-  // 0th signature must be signed by a mint credential and uses recoverable ecdsa NistP256.
+  // 0th signature must be signed by a mint key (see key_id).
   // All other signatures must be signed by a TTC credential.
   // For all non-base signatures, the first bytes are the serialized credential.
   //
@@ -160,6 +175,10 @@ message History {
   // server act as the "first" minted credential such that they can double spend but never
   // change the value or original token tags.
   bytes signature = 2;
+  // For a base, the ID of the mint key that signed it (token::key_id: a hash
+  // of the key), so a verifier finds the key among the trusted ones without
+  // recovering it from the signature. Empty for other entries.
+  bytes key_id = 3;
 }
 
 message Token {
